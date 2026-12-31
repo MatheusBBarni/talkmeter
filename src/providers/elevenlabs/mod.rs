@@ -244,7 +244,9 @@ async fn read(response: Response) -> Result<(HeaderMap, Vec<u8>), ProviderError>
 fn explain(status: StatusCode, code: Option<&str>) -> ProviderError {
     match code {
         Some("invalid_api_key" | "missing_api_key") => ProviderError::InvalidApiKey,
-        Some("insufficient_permissions") => ProviderError::MissingPermission,
+        Some("insufficient_permissions" | "missing_permissions") => {
+            ProviderError::MissingPermission
+        }
         Some("insufficient_credits" | "quota_exceeded") => ProviderError::OutOfCredits,
         Some("rate_limit_exceeded" | "concurrent_limit_exceeded" | "system_busy") => {
             ProviderError::RateLimited

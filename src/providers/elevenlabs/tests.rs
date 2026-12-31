@@ -54,6 +54,14 @@ fn error(status: u16, kind: &str, code: &str) -> Reply {
     )
 }
 
+/// A key without a permission, as the service was seen answering: 401, with
+/// `status` and no `code`. The errors page does not list it. See
+/// `docs/decisions.md`.
+const MISSING_PERMISSIONS: &str = r#"{"detail": {
+    "status": "missing_permissions",
+    "message": "The API key you used is missing the permission user_read to execute this operation."
+}}"#;
+
 /// Every error of the errors page that this app tells apart.
 const ERRORS: [(u16, &str, &str, ProviderError); 10] = {
     use ProviderError::*;
@@ -259,6 +267,10 @@ async fn the_code_decides_and_the_status_is_the_fallback() {
             ProviderError::OutOfCredits,
         ),
         (
+            Reply::json(401, MISSING_PERMISSIONS),
+            ProviderError::MissingPermission,
+        ),
+        (
             Reply::json(502, "<html>Bad gateway</html>"),
             ProviderError::ServiceDown,
         ),
@@ -396,6 +408,10 @@ async fn testing_the_key_tells_every_case_apart_and_sends_no_audio() {
         (Reply::json(200, SUBSCRIPTION), KeyCheck::Valid { balance }),
         (
             error(403, "authorization_error", "insufficient_permissions"),
+            KeyCheck::ValidWithoutBalance,
+        ),
+        (
+            Reply::json(401, MISSING_PERMISSIONS),
             KeyCheck::ValidWithoutBalance,
         ),
         (

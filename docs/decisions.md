@@ -146,7 +146,7 @@ Status: tested with private pasteboards, never with the real clipboard.
 Status: read, not tried with the real service.
 
 - `no_verbatim` is on by default, so sounds such as "hmmm" should not reach the text. The [speech-to-text reference](https://elevenlabs.io/docs/api-reference/speech-to-text/convert) says it removes filler words, false starts and non-speech sounds, and lists `scribe_v3` as supported.
-- It can be turned off in the settings, and then the text comes out as it was spoken.
+- The client accepts it on or off. The switch in the settings is still to come, so for now it is always on.
 - We do not filter words ourselves. "Um" is a hesitation in English and a word in Portuguese, so a list would damage correct text.
 - When nothing is left after the hesitations, the app pastes nothing, leaves the clipboard alone and still shows the cost, because the request was charged.
 
@@ -156,8 +156,10 @@ Status: tested with a local fake server and a fake keychain. The real Keychain a
 
 - The key is saved only in the login keychain, with [`keyring`](https://docs.rs/keyring/4.2.0/keyring/) 4.2.0, under the bundle identifier. The settings window gets back the last four characters and nothing else.
 - "Test key" reads the balance with [`GET /v1/user/subscription`](https://elevenlabs.io/docs/api-reference/user/subscription/get). It sends no audio, so it should cost nothing. It does not prove that the key can transcribe, and the window does not claim that.
+- The link to create a key is the one in the [quickstart](https://elevenlabs.io/docs/eleven-api/quickstart). The page behind it needs an account, so it has not been opened.
 - A key that works but cannot read the balance gets its own message, because it is not an invalid key.
+- A missing permission can arrive in two ways, and both count. The [errors page](https://elevenlabs.io/docs/eleven-api/resources/errors) lists 403 with the code `insufficient_permissions`. A [response posted in a forum](https://bbs.pyvideotrans.com/show/2624), dated January 2026, shows 401 with `missing_permissions` in `detail.status` and no code. That second one is only a report from a user, not tried with the real service. Reading that 401 as an invalid key would send the user to replace a key that works.
 - Requests go through [`reqwest`](https://docs.rs/reqwest/0.13.6/reqwest/struct.ClientBuilder.html) with retries and redirects turned off. A retry could be charged twice, and a redirect would take the `xi-api-key` header to another address.
-- Our errors never repeat what the server, the HTTP client or the keychain said, because any of them could contain the key. A test collects the logs of the whole process and looks for it.
+- Our errors never repeat what the server, the HTTP client or the keychain said, because any of them could contain the key. A test collects the logs of the whole process and looks for it. That test speaks plain HTTP to the fake server, so the logs of a real TLS connection were only read in the code of the libraries, not tested.
 - While the app still pastes a fixed sentence, it does not ask for a key. That turns on together with the microphone. Until then nothing in the app opens the settings window.
 - Still to be checked: whether macOS asks for access to the saved key again after each build.

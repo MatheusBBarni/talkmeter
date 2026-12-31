@@ -1000,7 +1000,7 @@ mod tests {
         form.click("create-key");
         assert_eq!(
             form.cx.opened_url().as_deref(),
-            Some("https://elevenlabs.io/app/developers/api-keys")
+            Some("https://elevenlabs.io/app/api/api-keys")
         );
     }
 
