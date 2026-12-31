@@ -205,6 +205,7 @@ fn states() -> Vec<State> {
         state("saved", true, Reason::Settings, &[]),
         state("just-saved", false, Reason::Settings, &["cmd-v", "enter"]),
         state("rejected", true, Reason::KeyRejected, &[]),
+        state("cannot-transcribe", true, Reason::KeyCannotTranscribe, &[]),
         state("testing", true, Reason::Settings, &["enter"]),
         state("removal", true, Reason::Settings, &["tab", "tab", "enter"]),
         tested("tested-valid", KeyCheck::Valid { balance }),

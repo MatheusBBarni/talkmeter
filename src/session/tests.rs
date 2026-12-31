@@ -5,6 +5,7 @@ use futures::executor::block_on;
 
 use super::*;
 use crate::core::audio::AudioClip;
+use crate::core::balance::Balance;
 use crate::core::machine::{KeyInput, ShortcutStatus};
 use crate::core::overlay::{FailureKind, Shortcut};
 use crate::logs;
@@ -46,6 +47,7 @@ struct Setup {
     key: Option<KeyError>,
     /// How many times the provider fails before it answers.
     failures: u32,
+    failure: FailureKind,
     restore_delay: Duration,
     /// Address of a fake provider, to send a recording to it for real.
     server: Option<String>,
@@ -57,6 +59,7 @@ impl Default for Setup {
             field: FieldStatus::Active,
             key: None,
             failures: 0,
+            failure: FailureKind::Offline,
             restore_delay: Duration::ZERO,
             server: None,
         }
@@ -119,7 +122,7 @@ impl Rig {
                     move |reply| {
                         let earlier = sent.fetch_add(1, Ordering::SeqCst);
                         reply.event(if earlier < setup.failures {
-                            Event::TranscriptionFailed(FailureKind::Offline)
+                            Event::TranscriptionFailed(setup.failure)
                         } else {
                             Event::Transcribed {
                                 text: "dictated".into(),
@@ -458,4 +461,82 @@ fn the_log_says_how_each_delivery_ended_and_never_the_text() {
         "delivery: failed, the clipboard refused the text"
     );
     assert!(!logs::captured().contains("dictated"));
+}
+
+fn may_work(messages: &Receiver<Message>) -> usize {
+    messages
+        .try_iter()
+        .filter(|m| matches!(m, Message::Event(_, Event::ApiKeyMayWork)))
+        .count()
+}
+
+#[test]
+fn only_a_new_key_or_a_test_that_passes_is_a_reason_to_try_again() {
+    const BALANCE: Balance = Balance {
+        used: 1,
+        limit: 2,
+        renews_at: None,
+    };
+    let typed = || ApiKey::new("fake-key-not-real-1234").unwrap();
+    for (answer, passes) in [
+        (KeyCheck::Valid { balance: BALANCE }, true),
+        (KeyCheck::ValidWithoutBalance, true),
+        (KeyCheck::Invalid, false),
+        (KeyCheck::NetworkBlocked, false),
+        (KeyCheck::RateLimited, false),
+        (KeyCheck::Offline, false),
+        (KeyCheck::ServiceDown, false),
+        (KeyCheck::Unexpected, false),
+    ] {
+        let (inbox, messages) = Inbox::new();
+        let check = Arc::new(move |_: ApiKey| async move { answer }.boxed());
+        let store = Keys::new(Arc::new(FakeVault::default()), check);
+        let keys = WatchedKeys::start(Arc::new(store), inbox);
+
+        assert_eq!(block_on(keys.check(None)), KeyCheck::NoKey);
+        assert_eq!(may_work(&messages), 0, "there is no key");
+        keys.save(typed()).unwrap();
+        assert_eq!(may_work(&messages), 1, "a new key");
+        keys.saved().unwrap();
+        assert_eq!(may_work(&messages), 0, "the settings only looked");
+        assert_eq!(block_on(keys.check(Some(typed()))), answer);
+        assert_eq!(may_work(&messages), 0, "this one is not saved");
+        assert_eq!(block_on(keys.check(None)), answer);
+        assert_eq!(may_work(&messages), usize::from(passes), "{answer:?}");
+        keys.remove().unwrap();
+        assert_eq!(may_work(&messages), 0, "removed");
+    }
+}
+
+#[test]
+fn a_rejected_key_waits_for_a_new_one_with_the_audio_in_memory() {
+    let mut rig = Rig::new(Setup {
+        failures: 1,
+        failure: FailureKind::InvalidApiKey,
+        ..Setup::default()
+    });
+    let failed = |can_try_again| Overlay::Failed {
+        kind: FailureKind::InvalidApiKey,
+        can_try_again,
+    };
+    let key = || ApiKey::new("fake-key-not-real-1234").unwrap();
+    rig.watch_keys();
+    rig.session.keys.save(key()).unwrap();
+    rig.hold();
+    rig.until(|o| *o == failed(false));
+    assert_eq!(soon(&mut rig.session.settings), Some(KeyProblem::Rejected));
+
+    // The window opens, looks at the saved key, and the user gives up on it.
+    rig.session.keys.saved().unwrap();
+    rig.session.commands.send(Command::TryAgain);
+    rig.session.commands.send(Command::OpenSettings);
+    assert_eq!(soon(&mut rig.session.settings), Some(KeyProblem::Rejected));
+    assert_eq!(rig.sent.load(Ordering::SeqCst), 1);
+
+    rig.session.keys.save(key()).unwrap();
+    rig.until(|o| *o == failed(true));
+    assert_eq!(rig.sent.load(Ordering::SeqCst), 1);
+    rig.session.commands.send(Command::TryAgain);
+    rig.until(|o| *o == PASTED);
+    assert_eq!(rig.sent.load(Ordering::SeqCst), 2);
 }

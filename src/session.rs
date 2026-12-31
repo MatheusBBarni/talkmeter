@@ -38,7 +38,9 @@ pub enum Command {
     /// Open the page of the system settings with the permission that the
     /// shortcut waits for.
     OpenAccessibilitySettings,
-    /// Open the settings of the app. The answer comes in [`Session::settings`].
+    /// Open the settings of the app, from the message that says the shortcut
+    /// works or from a failure of the API key. The answer comes in
+    /// [`Session::settings`].
     OpenSettings,
     /// Say again whether the shortcut works, for a user who opened the app while
     /// it was running. It never disturbs a dictation or a failure.
@@ -259,6 +261,7 @@ impl KeyStore for WatchedKeys {
         let _order = self.lock();
         let saved = self.keys.save(key)?;
         self.report(true);
+        self.inbox.event(Event::ApiKeyMayWork);
         Ok(saved)
     }
 
@@ -270,7 +273,22 @@ impl KeyStore for WatchedKeys {
     }
 
     fn check(&self, key: Option<ApiKey>) -> BoxFuture<'static, KeyCheck> {
-        self.keys.check(key)
+        if key.is_some() {
+            // It is not saved, so no dictation would use it.
+            return self.keys.check(key);
+        }
+        let inbox = self.inbox.clone();
+        self.keys
+            .check(None)
+            .inspect(move |check| {
+                if matches!(
+                    check,
+                    KeyCheck::Valid { .. } | KeyCheck::ValidWithoutBalance
+                ) {
+                    inbox.event(Event::ApiKeyMayWork);
+                }
+            })
+            .boxed()
     }
 }
 

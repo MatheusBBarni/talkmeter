@@ -75,7 +75,7 @@ impl Content {
             Overlay::NeedsAccessibility => Self {
                 buttons: vec![Button {
                     id: "open-accessibility",
-                    label: strings::OPEN_SETTINGS,
+                    label: strings::SYSTEM_SETTINGS,
                     command: Command::OpenAccessibilitySettings,
                 }],
                 ..plain(
@@ -132,7 +132,24 @@ impl Content {
             Overlay::NothingRecognized { cost } => {
                 plain(Tone::Notice, strings::NOTHING_RECOGNIZED, costs(cost, None))
             }
-            Overlay::Failed { kind } => {
+            Overlay::Failed {
+                kind,
+                can_try_again,
+            } => {
+                let first = if can_try_again {
+                    Button {
+                        id: "try-again",
+                        label: strings::TRY_AGAIN,
+                        command: Command::TryAgain,
+                    }
+                } else {
+                    // The same key would fail again, so the way out is there.
+                    Button {
+                        id: "open-settings",
+                        label: strings::OPEN_SETTINGS,
+                        command: Command::OpenSettings,
+                    }
+                };
                 let (kept, erase) = match kind {
                     FailureKind::NotDelivered => (
                         vec![strings::TEXT_KEPT.into(), strings::NOT_SENT_AGAIN.into()],
@@ -142,11 +159,7 @@ impl Content {
                 };
                 Self {
                     buttons: vec![
-                        Button {
-                            id: "try-again",
-                            label: strings::TRY_AGAIN,
-                            command: Command::TryAgain,
-                        },
+                        first,
                         Button {
                             id: "erase",
                             label: erase,
@@ -250,7 +263,7 @@ mod tests {
         );
         assert_eq!(
             buttons(&shown),
-            [("Open settings", Command::OpenAccessibilitySettings)]
+            [("System Settings", Command::OpenAccessibilitySettings)]
         );
     }
 
@@ -371,6 +384,7 @@ mod tests {
     fn only_a_failure_offers_to_try_again() {
         let shown = content(Overlay::Failed {
             kind: FailureKind::Offline,
+            can_try_again: true,
         });
         assert_eq!(shown.tone, Tone::Problem);
         assert_eq!(shown.title, "No internet connection");
@@ -385,9 +399,43 @@ mod tests {
     }
 
     #[test]
+    fn a_key_that_cannot_work_sends_the_user_to_the_settings() {
+        for (kind, title) in [
+            (FailureKind::InvalidApiKey, "Invalid API key"),
+            (FailureKind::MissingPermission, "Key cannot transcribe"),
+        ] {
+            let failed = |can_try_again| {
+                content(Overlay::Failed {
+                    kind,
+                    can_try_again,
+                })
+            };
+            let shown = failed(false);
+            assert_eq!(shown.title, title);
+            assert_eq!(shown.details, ["Your audio is still in memory"]);
+            assert_eq!(
+                buttons(&shown),
+                [
+                    ("Open settings", Command::OpenSettings),
+                    ("Erase audio", Command::Dismiss)
+                ]
+            );
+            // The key changed since then.
+            assert_eq!(
+                buttons(&failed(true)),
+                [
+                    ("Try again", Command::TryAgain),
+                    ("Erase audio", Command::Dismiss)
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn a_text_that_was_not_delivered_does_not_blame_the_transcription() {
         let shown = content(Overlay::Failed {
             kind: FailureKind::NotDelivered,
+            can_try_again: true,
         });
         assert_eq!(shown.tone, Tone::Problem);
         assert_eq!(shown.title, "Could not copy the text");

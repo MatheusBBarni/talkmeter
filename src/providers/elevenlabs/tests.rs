@@ -500,3 +500,11 @@ async fn the_key_never_shows_up_in_a_log_an_error_or_a_debug() {
         assert!(!text.contains("fake-key"));
     }
 }
+
+#[tokio::test]
+async fn testing_a_key_against_a_silent_server_ends_and_blames_the_connection() {
+    let server = Server::start(Reply::Silence);
+    let client = client_with(&server, Duration::from_millis(100));
+    assert_eq!(client.check_key().await, KeyCheck::Offline);
+    server.wait_for_hang_up().await;
+}

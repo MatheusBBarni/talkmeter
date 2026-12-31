@@ -26,6 +26,7 @@ use talkmeter::{
 
 const FAILED: Overlay = Overlay::Failed {
     kind: FailureKind::Offline,
+    can_try_again: true,
 };
 
 fn main() {
@@ -130,7 +131,18 @@ fn every_state(overlays: &UnboundedSender<Overlay>) {
         FailureKind::NotDelivered,
         FailureKind::Other,
     ] {
-        show(overlays, Overlay::Failed { kind }, STAY);
+        let can_try_again = !matches!(
+            kind,
+            FailureKind::InvalidApiKey | FailureKind::MissingPermission
+        );
+        show(
+            overlays,
+            Overlay::Failed {
+                kind,
+                can_try_again,
+            },
+            STAY,
+        );
     }
 }
 

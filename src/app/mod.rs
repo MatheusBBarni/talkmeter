@@ -20,7 +20,7 @@ use objc2::MainThreadMarker;
 
 use crate::{
     core::overlay::Overlay,
-    session::{Command, KeyProblem, Session},
+    session::{Command, Session},
 };
 use api_key_form::Reason;
 use overlay_view::OnCommand;
@@ -40,11 +40,7 @@ pub fn run(session: Session) {
     let on_command = move |command| commands.send(command);
     start(overlays, on_command, move |cx| {
         settings_window::bind_keys(cx);
-        let reasons = asked.map(|problem| match problem {
-            None => Reason::Settings,
-            Some(KeyProblem::Missing) => Reason::KeyMissing,
-            Some(KeyProblem::Rejected) => Reason::KeyRejected,
-        });
+        let reasons = asked.map(Reason::from);
         let settings = Settings::new(keys);
         cx.spawn(async move |cx| settings.follow(reasons, cx).await)
             .detach();

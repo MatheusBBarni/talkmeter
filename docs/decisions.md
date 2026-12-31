@@ -181,9 +181,23 @@ Status: tested in code, not yet on screen.
 Status: tested with a simulated permission. Nobody has granted or taken away the real one with this code yet.
 
 - Without the permission the app stays open, asks macOS for it once and says in the floating window that it is waiting. The shortcut should start to work within about a second of the permission, with no restart.
-- If the permission is taken away while the app is open, the app stops listening to the keyboard and shows the notice again. It does not ask macOS a second time.
+- If the permission is taken away while the app is open, the app stops listening to the keyboard and shows the notice again. It does not ask macOS a second time. A second later it checks what macOS answers now.
 - A recording in progress is discarded, because the release of the shortcut would never arrive. A transcription, a delivery, or the audio or text kept by a failure is not touched.
 - macOS posts `com.apple.tcc.access.changed` when permissions change. We found that name in [`handy-keys`](https://docs.rs/crate/handy-keys/0.3.6/source/src/platform/macos/listener.rs) and not in the documentation of Apple. We read it with `notify_check`, from `man 3 notify`, after each key or once a second.
 - After a change we create an empty event tap to learn whether the permission is there, because `AXIsProcessTrusted` can keep an old answer. We do not do this in a loop: `handy-keys` used to ask about its tap ten times a second, and that [crashed a whole Mac](https://github.com/cjpais/Handy/issues/1827). It was fixed in 0.3.3, and we use 0.3.6.
+- When the answer of macOS goes from "no" to "yes", it may still refuse the event tap for a moment. The app tries again every second, up to five times, with the notice about the permission still on screen. Only then does it say that the shortcut failed, write the reason to the log and go back to trying every 30 seconds. This is the same for a first permission and for one that was taken away and came back. The delay was simulated in the tests, not seen on a real Mac.
+- There is one exception. After the permission is taken away, macOS may go on answering "yes" without ever having said "no". A refused event tap then proves nothing, because the permission is probably still missing. The app keeps the notice about the permission, says nothing about a failure and tries again every 30 seconds. If the permission did come back and macOS refuses the first tries, the notice stays until the next of those tries.
+- An announced change can be about any app, so it does not renew those five tries. It only brings the next try forward, and that has a limit too: five times, and each one spent takes 30 seconds to come back. With a change every second for ten minutes, the tests allow at most 50 event taps. Without the limit there were 599.
+- While the shortcut works, each announced change creates up to four empty event taps, with no limit over time: two are ours, and two come from `handy-keys`, which checks on its own and stops listening when the permission is gone. It does not tell the app, so our check is what shows the notice and discards the recording. We accept that cost, because permissions rarely change. The two of `handy-keys` were read in its code, not measured.
 - If the shortcut fails for another reason, the window says so, the reason goes to the log, and the app tries again every 30 seconds.
 - The log says when the shortcut starts, when the permission is missing and how each delivery ended. Presses of the shortcut are logged only at `debug`. Those lines have fixed text, so they cannot carry another key or what was dictated. The only variable part is the reason of a shortcut that failed to start, which comes from `handy-keys`.
+
+## 2026-12-31: a failure caused by the API key
+
+Status: tested against a fake provider.
+
+- When the provider rejects the key, or the key may not transcribe, "Try again" would only fail again. The window offers "Open settings" instead. The audio stays in memory.
+- "Try again" comes back when a new key is saved or when the saved key passes the test in the settings. A key that passes but cannot read the balance counts too. Testing a key that was typed and not saved does not.
+- Nothing is sent again by itself.
+- If the key changed while an answer was on its way, that answer does not blame the new key.
+- Of these failures, only a rejected key opens the settings by itself, once per request. If the key was removed while the audio was being transcribed, the settings ask for a key instead of saying that it was rejected.

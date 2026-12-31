@@ -22,6 +22,8 @@ const FAILED: Event = Event::Shortcut(ShortcutStatus::Failed);
 const DOWN: Event = Event::Key(KeyInput::ShortcutDown);
 const UP: Event = Event::Key(KeyInput::ShortcutUp);
 
+const REFUSED_AFTER_COMING_BACK: &str = "refused after coming back";
+
 /// A Mac whose permission the test controls. Its clock only moves when
 /// somebody waits.
 struct Mac {
@@ -31,9 +33,18 @@ struct Mac {
     stale: bool,
     /// The tap cannot be created, permission or not.
     broken: bool,
+    /// How many more times the tap is refused, although the permission is there.
+    refusals: u32,
+    /// What macOS says when it refuses the tap.
+    reason: &'static str,
     announced: bool,
+    /// Some app gains or loses a permission every second.
+    restless: bool,
     connected: bool,
     connections: u32,
+    /// The connections that got as far as asking for a tap, which is what
+    /// costs macOS something.
+    taps: u32,
     asked: u32,
     keys: VecDeque<KeyEvent>,
     /// The listener ends by itself at the next key.
@@ -49,7 +60,9 @@ impl System for Fake {
     }
 
     fn wait(&mut self, time: Duration) {
-        self.0.borrow_mut().now += time;
+        let mut mac = self.0.borrow_mut();
+        mac.now += time;
+        mac.announced |= mac.restless;
     }
 
     fn connect(&mut self) -> handy_keys::Result<()> {
@@ -59,8 +72,11 @@ impl System for Fake {
         if !mac.granted && !mac.stale {
             return Err(Error::AccessibilityNotGranted);
         }
-        if !mac.granted || mac.broken {
-            return Err(Error::EventTapCreationFailed("no tap".into()));
+        mac.taps += 1;
+        let refused = mac.refusals > 0;
+        mac.refusals = mac.refusals.saturating_sub(1);
+        if !mac.granted || mac.broken || refused {
+            return Err(Error::EventTapCreationFailed(mac.reason.into()));
         }
         mac.connected = true;
         Ok(())
@@ -110,9 +126,13 @@ impl Rig {
             granted,
             stale: false,
             broken: false,
+            refusals: 0,
+            reason: "no tap",
             announced: false,
+            restless: false,
             connected: false,
             connections: 0,
+            taps: 0,
             asked: 0,
             keys: VecDeque::new(),
             dies: false,
@@ -202,6 +222,201 @@ fn it_becomes_active_by_itself_soon_after_the_permission_arrives() {
         rig.release();
         assert_eq!(rig.run(1), [DOWN, UP]);
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Before {
+    Never,
+    TakenAway,
+    /// Taken away, and macOS went on saying that it was there.
+    Stale,
+}
+
+/// A Mac that just got the permission.
+fn rig_with_a_new_permission(before: Before, announced: bool) -> Rig {
+    let mut rig = Rig::new(before != Before::Never);
+    rig.run(1);
+    if before != Before::Never {
+        rig.mac.borrow_mut().stale = before == Before::Stale;
+        rig.grant(false);
+    }
+    rig.run(60);
+    rig.mac.borrow_mut().granted = true;
+    rig.mac.borrow_mut().announced = announced;
+    rig.mac.borrow_mut().connections = 0;
+    rig
+}
+
+#[test]
+fn a_tap_refused_right_after_the_permission_arrives_is_not_a_failure() {
+    // While macOS says that the permission is missing it is looked for all the
+    // time, so the announcement makes no difference.
+    for (before, announced) in [
+        (Before::Never, true),
+        (Before::Never, false),
+        (Before::TakenAway, true),
+        (Before::TakenAway, false),
+    ] {
+        for refusals in 1..=3 {
+            let mut rig = rig_with_a_new_permission(before, announced);
+            rig.mac.borrow_mut().refusals = refusals;
+            let events = rig.run(u64::from(refusals) + 2);
+            let case = format!("before: {before:?}, announced: {announced}, {refusals}");
+            assert_eq!(events, [ACTIVE], "{case}");
+            assert_eq!(rig.mac.borrow().connections, refusals + 1, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_tap_always_refused_after_the_permission_arrives_is_a_failure_and_the_haste_ends() {
+    for before in [Before::Never, Before::TakenAway] {
+        for announced in [true, false] {
+            let case = format!("before: {before:?}, announced: {announced}");
+            let mut rig = rig_with_a_new_permission(before, announced);
+            rig.mac.borrow_mut().broken = true;
+            assert_eq!(rig.run(10), [FAILED], "{case}");
+            assert!(rig.mac.borrow().connections <= 7, "{case}");
+            rig.mac.borrow_mut().connections = 0;
+            assert_eq!(rig.run(600), [], "{case}");
+            let connections = rig.mac.borrow().connections;
+            assert!(connections <= 21, "{connections} in ten minutes, {case}");
+
+            rig.mac.borrow_mut().broken = false;
+            assert_eq!(rig.run(31), [ACTIVE], "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_permission_that_came_back_and_is_refused_is_explained_in_the_log() {
+    logs::capture();
+    let mut rig = rig_with_a_new_permission(Before::TakenAway, true);
+    rig.mac.borrow_mut().broken = true;
+    rig.mac.borrow_mut().reason = REFUSED_AFTER_COMING_BACK;
+    rig.run(10);
+    assert!(logs::captured().contains(REFUSED_AFTER_COMING_BACK));
+}
+
+#[test]
+fn a_permission_that_comes_back_soon_after_the_listener_died_is_not_missed() {
+    // Nothing is announced, so only looking shows that it was gone.
+    let mut rig = Rig::new(true);
+    rig.run(1);
+    rig.mac.borrow_mut().dies = true;
+    rig.mac.borrow_mut().granted = false;
+    assert_eq!(rig.run(5), [NO_PERMISSION]);
+    rig.mac.borrow_mut().granted = true;
+    rig.mac.borrow_mut().broken = true;
+    assert_eq!(rig.run(10), [FAILED]);
+}
+
+#[test]
+fn after_a_stale_answer_a_refused_tap_stays_quiet_and_waits_for_the_slow_retry() {
+    let mut rig = rig_with_a_new_permission(Before::Stale, true);
+    rig.mac.borrow_mut().refusals = 2;
+    assert_eq!(rig.run(10), [], "it could still be the old answer");
+    assert_eq!(rig.run(25), [ACTIVE]);
+}
+
+#[test]
+fn changes_in_other_apps_all_the_time_bring_no_endless_tries() {
+    let failed = || {
+        let mut rig = Rig::new(true);
+        rig.mac.borrow_mut().broken = true;
+        assert_eq!(rig.run(5), [FAILED]);
+        rig
+    };
+    let stale = || {
+        let rig = rig_with_a_new_permission(Before::Stale, false);
+        rig.mac.borrow_mut().granted = false;
+        rig
+    };
+    let refused_after_coming_back = || {
+        let mut rig = rig_with_a_new_permission(Before::TakenAway, true);
+        rig.mac.borrow_mut().broken = true;
+        rig.run(10);
+        rig
+    };
+    let cases: [(&str, &dyn Fn() -> Rig); 3] = [
+        ("failed", &failed),
+        ("stale", &stale),
+        ("refused after coming back", &refused_after_coming_back),
+    ];
+    let mut taps = Vec::new();
+    for (case, rig) in cases {
+        let mut rig = rig();
+        rig.mac.borrow_mut().restless = true;
+        rig.mac.borrow_mut().taps = 0;
+        assert_eq!(rig.run(600), [], "{case}");
+        taps.push((case, rig.mac.borrow().taps));
+
+        // The shortcut still comes back by itself.
+        rig.mac.borrow_mut().granted = true;
+        rig.mac.borrow_mut().broken = false;
+        assert_eq!(rig.run(31), [ACTIVE], "{case}");
+    }
+    assert!(
+        taps.iter().all(|(_, taps)| *taps <= 50),
+        "in ten minutes: {taps:?}"
+    );
+}
+
+#[test]
+fn a_change_is_looked_at_soon_again_after_a_storm_of_them() {
+    // At every moment between two slow retries, so that none of them helps.
+    for quiet in 60..60 + SLOW_RETRY.as_secs() {
+        let mut rig = rig_with_a_new_permission(Before::Stale, false);
+        rig.mac.borrow_mut().granted = false;
+        rig.mac.borrow_mut().restless = true;
+        rig.run(600);
+        rig.mac.borrow_mut().restless = false;
+        rig.run(quiet);
+        rig.grant(true);
+        assert_eq!(rig.run(2), [ACTIVE], "after {quiet} seconds");
+    }
+}
+
+#[test]
+fn changes_in_other_apps_do_not_put_off_a_failure() {
+    let mut rig = rig_with_a_new_permission(Before::TakenAway, true);
+    rig.mac.borrow_mut().restless = true;
+    rig.mac.borrow_mut().broken = true;
+    assert_eq!(rig.run(10), [FAILED]);
+}
+
+#[test]
+fn waiting_for_a_permission_that_macos_denies_never_asks_for_a_tap() {
+    for restless in [true, false] {
+        let mut rig = Rig::new(false);
+        rig.mac.borrow_mut().restless = restless;
+        assert_eq!(rig.run(600), [NO_PERMISSION]);
+        assert_eq!(rig.mac.borrow().taps, 0);
+    }
+}
+
+#[test]
+fn a_change_in_another_app_brings_no_haste_to_a_shortcut_that_failed() {
+    let mut rig = Rig::new(true);
+    rig.mac.borrow_mut().broken = true;
+    assert_eq!(rig.run(5), [FAILED]);
+    rig.mac.borrow_mut().connections = 0;
+    rig.mac.borrow_mut().announced = true;
+    assert_eq!(rig.run(20), []);
+    assert_eq!(
+        rig.mac.borrow().connections,
+        2,
+        "every change gets two looks"
+    );
+}
+
+#[test]
+fn a_permission_that_only_seems_to_be_back_does_not_bring_haste_for_long() {
+    let mut rig = rig_with_a_new_permission(Before::Stale, true);
+    rig.mac.borrow_mut().granted = false;
+    assert_eq!(rig.run(600), [], "the notice of the permission stays");
+    let connections = rig.mac.borrow().connections;
+    assert!(connections <= 27, "{connections} in ten minutes");
 }
 
 #[test]
@@ -316,6 +531,9 @@ fn the_log_follows_the_shortcut_and_never_what_is_typed() {
 
     // Everything this module may ever say. Tests that run at the same time
     // only add lines of the same kind.
+    let explained = format!(
+        "the shortcut does not work: Failed to create event tap: {REFUSED_AFTER_COMING_BACK}"
+    );
     let allowed = [
         "the shortcut is active",
         "the shortcut waits for the Accessibility permission",
@@ -324,6 +542,7 @@ fn the_log_follows_the_shortcut_and_never_what_is_typed() {
         "the shortcut does not work: Event loop not running",
         "shortcut pressed",
         "shortcut released",
+        &explained,
     ];
     let logs = logs::captured();
     let said: Vec<_> = logs

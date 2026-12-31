@@ -18,7 +18,10 @@ use super::{
     strings::{self, Notice},
     theme::Theme,
 };
-use crate::providers::{ApiKey, KeyCheck, KeyStore, KeyStoreError, SavedKey};
+use crate::{
+    core::machine::KeyProblem,
+    providers::{ApiKey, KeyCheck, KeyStore, KeyStoreError, SavedKey},
+};
 
 const CONTEXT: &str = "ApiKeyForm";
 
@@ -43,6 +46,20 @@ pub enum Reason {
     KeyMissing,
     /// ElevenLabs refused the saved key during a dictation.
     KeyRejected,
+    /// The saved key works, but may not transcribe.
+    KeyCannotTranscribe,
+}
+
+/// `None` is the user opening the settings.
+impl From<Option<KeyProblem>> for Reason {
+    fn from(problem: Option<KeyProblem>) -> Self {
+        match problem {
+            None => Self::Settings,
+            Some(KeyProblem::Missing) => Self::KeyMissing,
+            Some(KeyProblem::Rejected) => Self::KeyRejected,
+            Some(KeyProblem::CannotTranscribe) => Self::KeyCannotTranscribe,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +170,12 @@ impl ApiKeyForm {
                     self.replacing = true;
                     self.confirming_removal = false;
                     self.notice = Some((Tone::Problem, strings::key_check(KeyCheck::Invalid)));
+                }
+                // The user may fix the same key on ElevenLabs, so it stays there
+                // to be tested again.
+                Reason::KeyCannotTranscribe => {
+                    self.confirming_removal = false;
+                    self.notice = Some((Tone::Problem, strings::key_cannot_transcribe()));
                 }
             }
             self.load(reason, window, cx);
@@ -465,6 +488,40 @@ enum Look {
     Danger,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ButtonColors {
+    background: gpui::Rgba,
+    hover: gpui::Rgba,
+    pressed: gpui::Rgba,
+    text: gpui::Rgba,
+}
+
+impl ButtonColors {
+    fn of(look: Look, disabled: bool, theme: &Theme) -> Self {
+        let plain = Self {
+            background: theme.button,
+            hover: theme.button_hover,
+            pressed: theme.button_pressed,
+            text: theme.text,
+        };
+        match look {
+            // The light text would fade into the color, and gray reads as "off".
+            Look::Main if disabled => plain,
+            Look::Main => Self {
+                background: theme.accent,
+                hover: theme.accent_hover,
+                pressed: theme.accent_pressed,
+                text: theme.on_accent,
+            },
+            Look::Plain => plain,
+            Look::Danger => Self {
+                text: theme.tone(Tone::Problem),
+                ..plain
+            },
+        }
+    }
+}
+
 fn button(
     id: &'static str,
     label: &'static str,
@@ -472,15 +529,12 @@ fn button(
     disabled: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let look = match look {
-        // Its light text would fade into the color, and gray reads as "off".
-        Look::Main if disabled => Look::Plain,
-        look => look,
-    };
-    let (background, hover, pressed) = match look {
-        Look::Main => (theme.accent, theme.accent_hover, theme.accent_pressed),
-        Look::Plain | Look::Danger => (theme.button, theme.button_hover, theme.button_pressed),
-    };
+    let ButtonColors {
+        background,
+        hover,
+        pressed,
+        text,
+    } = ButtonColors::of(look, disabled, theme);
     let ring = theme.accent;
     let gap = theme.background;
     div()
@@ -499,11 +553,7 @@ fn button(
         .bg(background)
         .text_size(px(13.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(match look {
-            Look::Main => theme.on_accent,
-            Look::Plain => theme.text,
-            Look::Danger => theme.tone(Tone::Problem),
-        })
+        .text_color(text)
         .whitespace_nowrap()
         .focus_visible(move |style| {
             // A gap and then a ring, to be seen on a button of the same color.
@@ -916,6 +966,15 @@ mod tests {
         assert_eq!(form.store.checks().len(), 1, "one letter turns them on");
     }
 
+    #[test]
+    fn the_main_button_loses_its_color_while_it_is_off() {
+        for theme in [Theme::light(), Theme::dark()] {
+            let off = ButtonColors::of(Look::Main, true, &theme);
+            assert_eq!(off, ButtonColors::of(Look::Plain, true, &theme));
+            assert_ne!(off, ButtonColors::of(Look::Main, false, &theme));
+        }
+    }
+
     #[gpui::test]
     fn a_button_is_off_while_it_has_nothing_to_do(cx: &mut TestAppContext) {
         let mut form = open(Arc::default(), Reason::Settings, cx);
@@ -1077,6 +1136,33 @@ mod tests {
         assert_eq!(form.notice(), Some(strings::key_check(KeyCheck::Invalid)));
         form.click("cancel");
         assert!(form.has("saved-key"));
+    }
+
+    #[test]
+    fn each_problem_opens_the_form_with_its_own_reason() {
+        for (problem, reason) in [
+            (None, Reason::Settings),
+            (Some(KeyProblem::Missing), Reason::KeyMissing),
+            (Some(KeyProblem::Rejected), Reason::KeyRejected),
+            (
+                Some(KeyProblem::CannotTranscribe),
+                Reason::KeyCannotTranscribe,
+            ),
+        ] {
+            assert_eq!(Reason::from(problem), reason);
+        }
+    }
+
+    #[gpui::test]
+    fn a_key_that_may_not_transcribe_can_be_fixed_or_replaced(cx: &mut TestAppContext) {
+        let mut form = open(FakeStore::with(FAKE), Reason::KeyCannotTranscribe, cx);
+        assert_eq!(form.notice(), Some(strings::key_cannot_transcribe()));
+        assert!(form.has("saved-key"));
+        assert!(form.has("replace-key"));
+        // The focus is on "Test key", for who fixed the key on ElevenLabs.
+        form.press("enter");
+        assert_eq!(form.store.checks(), [None]);
+        assert_eq!(form.store.key(), ApiKey::new(FAKE));
     }
 
     #[gpui::test]

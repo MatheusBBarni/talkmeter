@@ -81,6 +81,8 @@ pub enum KeyProblem {
     Missing,
     /// The provider refused it. The audio is kept.
     Rejected,
+    /// The provider accepted it, but not to transcribe. The audio is kept.
+    CannotTranscribe,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -118,6 +120,9 @@ pub enum Event {
     ApiKey {
         saved: bool,
     },
+    /// There is a reason to try the API key again: a new one was saved, or the
+    /// saved one passed a test.
+    ApiKeyMayWork,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -203,6 +208,25 @@ struct Phrase {
 struct Failure {
     kind: FailureKind,
     kept: Kept,
+    can_try_again: bool,
+}
+
+impl Failure {
+    /// What to say in the settings, when the way out is there.
+    fn key_problem(&self) -> Option<KeyProblem> {
+        match self.kind {
+            _ if self.can_try_again => None,
+            FailureKind::MissingPermission => Some(KeyProblem::CannotTranscribe),
+            _ => Some(KeyProblem::Rejected),
+        }
+    }
+
+    fn overlay(&self) -> Overlay {
+        Overlay::Failed {
+            kind: self.kind,
+            can_try_again: self.can_try_again,
+        }
+    }
 }
 
 /// What a failure leaves to try again with.
@@ -271,6 +295,9 @@ pub struct Machine {
     phase: Phase,
     checks: u64,
     key_missing: bool,
+    /// The API key may have changed since the audio was sent, so its answer says
+    /// nothing about the key that is saved now.
+    key_changed_meanwhile: bool,
     /// `None` until the first answer. A problem is shown whenever there is
     /// nothing else to show.
     shortcut: Option<ShortcutStatus>,
@@ -369,18 +396,26 @@ impl Machine {
             Event::Transcribed { text, cost } => self.transcribed(now, text, cost, effects),
             Event::TranscriptionFailed(kind) => {
                 if self.is_transcribing() {
-                    if kind == FailureKind::InvalidApiKey {
-                        effects.push(Effect::OpenSettings(Some(KeyProblem::Rejected)));
+                    let about_the_key = matches!(
+                        kind,
+                        FailureKind::InvalidApiKey | FailureKind::MissingPermission
+                    );
+                    let can_try_again = !about_the_key || self.key_changed_meanwhile;
+                    if kind == FailureKind::InvalidApiKey && !can_try_again {
+                        effects.push(self.key_settings(KeyProblem::Rejected));
                     }
                     self.phase = Phase::Failed(Failure {
                         kind,
                         kept: Kept::Audio,
+                        can_try_again,
                     });
                 }
             }
             Event::Delivered(delivery) => self.delivered(now, delivery, effects),
             Event::TryAgain => {
-                if let Phase::Failed(failure) = &self.phase {
+                if let Phase::Failed(failure) = &self.phase
+                    && failure.can_try_again
+                {
                     match failure.kept.clone() {
                         Kept::Audio if self.key_missing => {
                             effects.push(Effect::OpenSettings(Some(KeyProblem::Missing)));
@@ -411,10 +446,30 @@ impl Machine {
                 if matches!(self.phase, Phase::Ready { .. }) {
                     effects.push(Effect::OpenSettings(None));
                     self.phase = Phase::Idle;
+                } else if let Phase::Failed(failure) = &self.phase
+                    && let Some(problem) = failure.key_problem()
+                {
+                    effects.push(self.key_settings(problem));
                 }
             }
             Event::ShowStatus => self.show_status(now),
             Event::PointerOver(over) => self.pointer_over(now, over),
+            Event::ApiKeyMayWork => {
+                self.key_changed_meanwhile = true;
+                // Only the button changes. Sending again is up to the user.
+                if let Phase::Failed(failure)
+                | Phase::Recording(Recording {
+                    interrupted: Some(failure),
+                    ..
+                })
+                | Phase::NoKey {
+                    interrupted: Some(failure),
+                    ..
+                } = &mut self.phase
+                {
+                    failure.can_try_again = true;
+                }
+            }
             Event::ApiKey { saved } => {
                 self.key_missing = !saved;
                 if matches!(self.phase, Phase::NoKey { .. }) {
@@ -422,6 +477,16 @@ impl Machine {
                 }
             }
         }
+    }
+
+    /// The settings, about this problem of the key. A key that was removed since
+    /// has only one: there is none.
+    fn key_settings(&self, problem: KeyProblem) -> Effect {
+        Effect::OpenSettings(Some(if self.key_missing {
+            KeyProblem::Missing
+        } else {
+            problem
+        }))
     }
 
     fn shortcut(&mut self, now: Instant, status: ShortcutStatus, effects: &mut Vec<Effect>) {
@@ -605,6 +670,7 @@ impl Machine {
     }
 
     fn transcribe(&mut self, effects: &mut Vec<Effect>) {
+        self.key_changed_meanwhile = false;
         effects.push(Effect::Transcribe);
         self.set_step(Step::Transcribing);
     }
@@ -695,6 +761,7 @@ impl Machine {
             self.phase = Phase::Failed(Failure {
                 kind: FailureKind::NotDelivered,
                 kept: Kept::Phrase(phrase.clone()),
+                can_try_again: true,
             });
             return;
         }
@@ -732,7 +799,7 @@ impl Machine {
             Phase::NoKey {
                 interrupted: Some(failure),
                 ..
-            } => Overlay::Failed { kind: failure.kind },
+            } => failure.overlay(),
             Phase::NoKey { .. } => Overlay::Hidden,
             Phase::Recording(recording) => Overlay::Listening {
                 mode: recording.gesture.mode(),
@@ -749,7 +816,7 @@ impl Machine {
             Phase::Ready { shortcut, .. } => Overlay::Ready {
                 shortcut: *shortcut,
             },
-            Phase::Failed(failure) => Overlay::Failed { kind: failure.kind },
+            Phase::Failed(failure) => failure.overlay(),
         }
     }
 

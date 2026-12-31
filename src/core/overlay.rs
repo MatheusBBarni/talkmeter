@@ -93,9 +93,11 @@ pub enum Overlay {
     NothingRecognized {
         cost: Cost,
     },
-    /// Unless [`FailureKind`] says otherwise, the audio is still in memory and
-    /// "Try again" is on offer.
+    /// Unless [`FailureKind`] says otherwise, the audio is still in memory.
     Failed {
         kind: FailureKind,
+        /// Offer "Try again". While it is `false` the API key is the problem, and
+        /// what helps is to open the settings.
+        can_try_again: bool,
     },
 }

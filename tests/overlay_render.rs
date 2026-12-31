@@ -155,7 +155,14 @@ fn states() -> Vec<(&'static str, Overlay)> {
         level,
         field,
     };
-    let failed = |kind| Overlay::Failed { kind };
+    let failed = |kind| Overlay::Failed {
+        kind,
+        can_try_again: true,
+    };
+    let failed_for_good = |kind| Overlay::Failed {
+        kind,
+        can_try_again: false,
+    };
     let huge = Some(Cost::Estimated(12_345_678.));
     let ready = |control, shift| Overlay::Ready {
         shortcut: Shortcut {
@@ -237,6 +244,14 @@ fn states() -> Vec<(&'static str, Overlay)> {
         ),
         ("failed-invalid-key", failed(FailureKind::InvalidApiKey)),
         ("failed-permission", failed(FailureKind::MissingPermission)),
+        (
+            "failed-invalid-key-settings",
+            failed_for_good(FailureKind::InvalidApiKey),
+        ),
+        (
+            "failed-permission-settings",
+            failed_for_good(FailureKind::MissingPermission),
+        ),
         ("failed-out-of-credits", failed(FailureKind::OutOfCredits)),
         ("failed-rate-limited", failed(FailureKind::RateLimited)),
         ("failed-offline", failed(FailureKind::Offline)),

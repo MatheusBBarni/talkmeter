@@ -18,7 +18,10 @@ pub const OR_TAP_TWICE: &str = "Or tap it twice, then speak";
 pub const ACCESSIBILITY_OFF: &str = "Accessibility is off";
 pub const ACCESSIBILITY_USE: &str = "Shortcut and paste need it";
 pub const TURN_ACCESSIBILITY_ON: &str = "Turn it on for Talkmeter";
+/// The settings of Talkmeter.
 pub const OPEN_SETTINGS: &str = "Open settings";
+/// The settings of macOS, by the name they have there.
+pub const SYSTEM_SETTINGS: &str = "System Settings";
 pub const SHORTCUT_FAILED: &str = "The shortcut is not working";
 pub const SHORTCUT_RETRYING: &str = "Talkmeter keeps trying to turn it on";
 pub const LISTENING: &str = "Listening";
@@ -127,6 +130,14 @@ pub fn key_missing() -> Notice {
     Notice::new(
         "Add an API key to start dictating",
         "Paste a key from your ElevenLabs account.",
+    )
+}
+
+/// ElevenLabs lets each key do only some things. The key itself is right.
+pub fn key_cannot_transcribe() -> Notice {
+    Notice::new(
+        "This key cannot transcribe",
+        "Allow speech to text for it on ElevenLabs and test it again, or replace it.",
     )
 }
 
@@ -258,7 +269,7 @@ pub fn how_to_finish(mode: ListenMode) -> &'static str {
 pub fn failure(kind: FailureKind) -> &'static str {
     match kind {
         FailureKind::InvalidApiKey => "Invalid API key",
-        FailureKind::MissingPermission => "This key cannot transcribe",
+        FailureKind::MissingPermission => "Key cannot transcribe",
         FailureKind::OutOfCredits => "Out of credits",
         FailureKind::RateLimited => "Too many requests",
         FailureKind::Offline => "No internet connection",
@@ -449,7 +460,7 @@ mod tests {
         assert_eq!(failure(FailureKind::InvalidApiKey), "Invalid API key");
         assert_eq!(
             failure(FailureKind::MissingPermission),
-            "This key cannot transcribe"
+            "Key cannot transcribe"
         );
         assert_eq!(
             failure(FailureKind::NotDelivered),

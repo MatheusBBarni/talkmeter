@@ -574,6 +574,7 @@ fn a_failed_key_leaves_the_text_in_the_clipboard() {
 
 const NOT_DELIVERED: Overlay = Overlay::Failed {
     kind: FailureKind::NotDelivered,
+    can_try_again: true,
 };
 
 /// A phrase was transcribed, and then the clipboard did not take it.
@@ -699,6 +700,12 @@ fn a_new_recording_can_start_while_the_result_is_on_screen() {
 // RF-11 and the table of situations: failures.
 
 /// Every one the provider can cause.
+/// The failures that a request with the same key would repeat, with what each
+/// one says in the settings.
+const KEY_FAILURES: [(FailureKind, KeyProblem); 2] = [
+    (FailureKind::InvalidApiKey, KeyProblem::Rejected),
+    (FailureKind::MissingPermission, KeyProblem::CannotTranscribe),
+];
 const FAILURES: [FailureKind; 7] = [
     FailureKind::InvalidApiKey,
     FailureKind::MissingPermission,
@@ -714,7 +721,12 @@ fn every_failure_keeps_the_audio_and_never_sends_it_again_alone() {
     for kind in FAILURES {
         let mut rig = Rig::new();
         rig.hold_and_release().fail(kind).wait(3_600_000);
-        assert_eq!(rig.screen(), Overlay::Failed { kind });
+        let can_try_again = !KEY_FAILURES.map(|(kind, _)| kind).contains(&kind);
+        let failed = Overlay::Failed {
+            kind,
+            can_try_again,
+        };
+        assert_eq!(rig.screen(), failed);
         rig.never(Effect::DropClip);
         rig.saw(Effect::Transcribe);
     }
@@ -769,7 +781,8 @@ fn an_accidental_tap_does_not_cost_the_audio_of_a_failure() {
     assert_eq!(
         rig.screen(),
         Overlay::Failed {
-            kind: FailureKind::Offline
+            kind: FailureKind::Offline,
+            can_try_again: true,
         }
     );
     rig.never(Effect::DropClip);
@@ -874,6 +887,7 @@ fn the_next_press_after_saving_a_key_records() {
 fn a_rejected_key_is_reported_once_and_the_audio_waits_for_the_new_one() {
     let rejected = Overlay::Failed {
         kind: FailureKind::InvalidApiKey,
+        can_try_again: false,
     };
     let mut rig = Rig::new();
     rig.hold_and_release().fail(FailureKind::InvalidApiKey);
@@ -884,9 +898,9 @@ fn a_rejected_key_is_reported_once_and_the_audio_waits_for_the_new_one() {
     rig.wait(1_000).tap().wait(1_000);
     assert_eq!(rig.screen(), rejected);
     rig.saw(REJECTED);
-    rig.send(Event::ApiKey { saved: true });
-    assert_eq!(rig.screen(), rejected);
-    rig.send(Event::TryAgain);
+    rig.send(Event::ApiKey { saved: true })
+        .send(Event::ApiKeyMayWork)
+        .send(Event::TryAgain);
     assert_eq!(rig.count(&Effect::Transcribe), 2);
     rig.never(Effect::DropClip);
 }
@@ -915,7 +929,8 @@ fn removing_the_key_does_not_cost_the_audio_of_a_failure() {
     assert_eq!(
         rig.screen(),
         Overlay::Failed {
-            kind: FailureKind::Offline
+            kind: FailureKind::Offline,
+            can_try_again: true,
         }
     );
     rig.never(Effect::DropClip);
@@ -1041,6 +1056,7 @@ fn losing_the_shortcut_does_not_disturb_a_text_on_its_way() {
 fn a_failure_with_something_to_save_comes_before_the_shortcut() {
     const FAILED: Overlay = Overlay::Failed {
         kind: FailureKind::Offline,
+        can_try_again: true,
     };
     for (problem, notice) in PROBLEMS {
         let mut rig = Rig::new();
@@ -1064,7 +1080,8 @@ fn losing_the_shortcut_during_a_new_recording_keeps_the_failure_before_it() {
     assert_eq!(
         rig.screen(),
         Overlay::Failed {
-            kind: FailureKind::Offline
+            kind: FailureKind::Offline,
+            can_try_again: true,
         }
     );
     rig.never(Effect::DropClip);
@@ -1312,4 +1329,150 @@ fn a_kept_text_can_still_be_delivered_without_the_shortcut() {
     rig.send(NO_PERMISSION).send(Event::TryAgain);
     rig.field(FieldStatus::Inactive);
     assert_eq!(rig.count(&copy("hello")), 1, "{:#?}", rig.log);
+}
+
+// Settings from a failure of the API key.
+
+fn key_failure(kind: FailureKind, can_try_again: bool) -> Overlay {
+    Overlay::Failed {
+        kind,
+        can_try_again,
+    }
+}
+
+fn opened(problem: KeyProblem) -> Effect {
+    Effect::OpenSettings(Some(problem))
+}
+
+#[test]
+fn a_failure_of_the_key_offers_the_settings_and_not_another_try() {
+    for (kind, problem) in KEY_FAILURES {
+        let mut rig = Rig::new();
+        rig.hold_and_release().fail(kind);
+        assert_eq!(rig.screen(), key_failure(kind, false));
+        rig.send(Event::TryAgain);
+        rig.saw(Effect::Transcribe);
+
+        rig.log.clear();
+        rig.send(Event::OpenSettings);
+        assert_eq!(rig.log, [opened(problem)], "one window per click");
+    }
+}
+
+#[test]
+fn only_a_failure_of_the_key_leads_to_the_settings() {
+    for kind in FAILURES {
+        if KEY_FAILURES.map(|(kind, _)| kind).contains(&kind) {
+            continue;
+        }
+        let mut rig = Rig::new();
+        rig.hold_and_release().fail(kind);
+        rig.log.clear();
+        rig.send(Event::OpenSettings);
+        assert_eq!(rig.log, [], "{kind:?}");
+    }
+    let mut rig = rig_with_a_text_that_was_not_delivered();
+    rig.log.clear();
+    rig.send(Event::OpenSettings);
+    assert_eq!(rig.log, []);
+}
+
+#[test]
+fn hearing_that_there_is_a_key_does_not_bring_try_again_back() {
+    for (kind, _) in KEY_FAILURES {
+        let mut rig = Rig::new();
+        rig.hold_and_release().fail(kind);
+        // The settings say this just by opening.
+        rig.send(Event::ApiKey { saved: true });
+        assert_eq!(rig.screen(), key_failure(kind, false));
+        rig.send(Event::TryAgain);
+        rig.saw(Effect::Transcribe);
+    }
+}
+
+#[test]
+fn a_key_that_may_work_brings_try_again_back_and_sends_nothing_by_itself() {
+    for (kind, _) in KEY_FAILURES {
+        let mut rig = Rig::new();
+        rig.hold_and_release().fail(kind).wait(60_000);
+        rig.send(Event::ApiKeyMayWork).wait(60_000);
+        assert_eq!(rig.screen(), key_failure(kind, true));
+        rig.saw(Effect::Transcribe);
+        rig.never(Effect::DropClip);
+
+        rig.log.clear();
+        rig.send(Event::OpenSettings);
+        assert_eq!(rig.log, [], "the button is gone");
+        rig.send(Event::TryAgain).send(Event::TryAgain);
+        rig.saw(Effect::Transcribe);
+    }
+}
+
+#[test]
+fn a_new_key_that_fails_too_leads_back_to_the_settings() {
+    for (kind, _) in KEY_FAILURES {
+        let mut rig = Rig::new();
+        rig.hold_and_release().fail(kind);
+        rig.send(Event::ApiKeyMayWork).send(Event::TryAgain);
+        rig.fail(kind);
+        assert_eq!(rig.screen(), key_failure(kind, false));
+        rig.never(Effect::DropClip);
+    }
+}
+
+#[test]
+fn a_key_that_may_work_counts_even_while_a_new_phrase_hides_the_failure() {
+    let (kind, _) = KEY_FAILURES[0];
+    let mut rig = Rig::new();
+    rig.hold_and_release().fail(kind);
+    rig.down().wait(100).send(Event::ApiKeyMayWork);
+    rig.other_key();
+    assert_eq!(rig.screen(), key_failure(kind, true));
+
+    // The same, with the key removed and another one saved on the way.
+    let mut rig = Rig::new();
+    rig.hold_and_release().fail(kind);
+    rig.send(Event::ApiKey { saved: false }).down();
+    rig.wait(100).send(Event::ApiKeyMayWork);
+    rig.other_key();
+    assert_eq!(rig.screen(), key_failure(kind, true));
+}
+
+#[test]
+fn the_answer_to_the_old_key_does_not_blame_the_new_one() {
+    for (kind, problem) in KEY_FAILURES {
+        let mut rig = Rig::new();
+        rig.hold_and_release().send(Event::ApiKeyMayWork).fail(kind);
+        assert_eq!(rig.screen(), key_failure(kind, true));
+        rig.never(opened(problem));
+        // The next answer is about the new one.
+        rig.send(Event::TryAgain).fail(kind);
+        assert_eq!(rig.screen(), key_failure(kind, false));
+    }
+}
+
+#[test]
+fn with_the_key_removed_the_settings_ask_for_one() {
+    for (kind, _) in KEY_FAILURES {
+        let mut rig = Rig::new();
+        rig.hold_and_release().fail(kind);
+        rig.send(Event::ApiKey { saved: false });
+        rig.log.clear();
+        rig.send(Event::OpenSettings);
+        assert_eq!(rig.log, [MISSING]);
+    }
+}
+
+#[test]
+fn an_answer_that_blames_a_key_already_removed_asks_for_one() {
+    // The settings would open on an empty field, so there is nothing there
+    // that was rejected.
+    let mut rig = Rig::new();
+    rig.hold_and_release().send(Event::ApiKey { saved: false });
+    rig.log.clear();
+    rig.fail(FailureKind::InvalidApiKey);
+    rig.saw(MISSING);
+    rig.never(REJECTED);
+    assert_eq!(rig.screen(), key_failure(FailureKind::InvalidApiKey, false));
+    rig.never(Effect::DropClip);
 }

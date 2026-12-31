@@ -15,8 +15,17 @@ use crate::core::overlay::Shortcut;
 /// of the permission are noticed.
 pub(super) const STEP: Duration = Duration::from_secs(1);
 /// How often to try again when each try makes macOS create an event tap. A
-/// change of the permission does not wait for it.
+/// change of the permission does not wait for it, within [`EARLY_TRIES`].
 const SLOW_RETRY: Duration = Duration::from_secs(30);
+/// How many times to try again after one [`STEP`] when macOS stops saying that
+/// the permission is missing. It may still refuse the tap for a moment. The
+/// limit is there because asking about taps too often has crashed a whole Mac
+/// (<https://github.com/cjpais/Handy/issues/1827>).
+const QUICK_RETRIES: u32 = 5;
+/// How many tries the changes that macOS announces may bring forward. They can
+/// be about any app and never end, so each one spent takes a [`SLOW_RETRY`] to
+/// come back.
+const EARLY_TRIES: u32 = 5;
 
 /// The keyboard and the permission, as macOS gives them.
 pub(super) trait System {
@@ -41,9 +50,10 @@ pub(super) trait System {
 enum State {
     Starting,
     Active,
-    /// The permission is missing. `revoked` means that there was one before.
+    /// The permission is missing. `denied` means that macOS said so since then.
+    /// Until it does, its answer may still be the one from before.
     NoPermission {
-        revoked: bool,
+        denied: bool,
     },
     Failed,
 }
@@ -56,6 +66,10 @@ pub(super) struct Watch<S> {
     state: State,
     asked: bool,
     retry_at: Instant,
+    /// How many of the [`QUICK_RETRIES`] are left.
+    quick_retries: u32,
+    /// How many of the [`EARLY_TRIES`] are left.
+    early_tries: u32,
     /// macOS may take a moment to apply a change it has already announced, so
     /// every change is looked at twice.
     look_again_at: Option<Instant>,
@@ -71,6 +85,8 @@ impl<S: System> Watch<S> {
             translator: Translator::new(shortcut),
             state: State::Starting,
             asked: false,
+            quick_retries: 0,
+            early_tries: EARLY_TRIES,
             look_again_at: None,
         }
     }
@@ -79,7 +95,14 @@ impl<S: System> Watch<S> {
     pub fn step(&mut self, sink: &mut impl FnMut(Instant, Event)) {
         if self.state == State::Active {
             self.listen(sink);
-        } else if self.permission_may_have_changed() || self.system.now() >= self.retry_at {
+            return;
+        }
+        let may_have_changed = self.permission_may_have_changed();
+        if self.system.now() >= self.retry_at {
+            self.early_tries = EARLY_TRIES.min(self.early_tries + 1);
+            self.connect(sink);
+        } else if may_have_changed && self.early_tries > 0 {
+            self.early_tries -= 1;
             self.connect(sink);
         } else {
             self.system.wait(STEP);
@@ -137,10 +160,13 @@ impl<S: System> Watch<S> {
             }
             Err(handy_keys::Error::AccessibilityNotGranted) => {
                 self.retry_at = self.system.now() + STEP;
-                if !matches!(self.state, State::NoPermission { .. }) {
+                self.quick_retries = QUICK_RETRIES;
+                let denied = State::NoPermission { denied: true };
+                if matches!(self.state, State::NoPermission { .. }) {
+                    self.state = denied;
+                } else {
                     log::info!("the shortcut waits for the Accessibility permission");
-                    let state = State::NoPermission { revoked: false };
-                    self.enter(state, ShortcutStatus::NoPermission, sink);
+                    self.enter(denied, ShortcutStatus::NoPermission, sink);
                 }
                 if !self.asked {
                     self.asked = true;
@@ -149,8 +175,15 @@ impl<S: System> Watch<S> {
             }
             // macOS may go on telling a running app that it has a permission
             // that was taken away, and then this is how the lack of it shows.
-            Err(_) if self.state == (State::NoPermission { revoked: true }) => {
+            Err(_) if self.state == (State::NoPermission { denied: false }) => {
                 self.retry_at = self.system.now() + SLOW_RETRY;
+            }
+            Err(_)
+                if self.state == (State::NoPermission { denied: true })
+                    && self.quick_retries > 0 =>
+            {
+                self.quick_retries -= 1;
+                self.retry_at = self.system.now() + STEP;
             }
             Err(error) => self.failed(&error, sink),
         }
@@ -168,8 +201,9 @@ impl<S: System> Watch<S> {
         log::info!("the Accessibility permission was taken away");
         // Whoever took it away does not want to be asked for it.
         self.asked = true;
-        self.retry_at = self.system.now() + SLOW_RETRY;
-        let state = State::NoPermission { revoked: true };
+        // Soon, to hear macOS deny it before it can come back.
+        self.retry_at = self.system.now() + STEP;
+        let state = State::NoPermission { denied: false };
         self.enter(state, ShortcutStatus::NoPermission, sink);
     }
 

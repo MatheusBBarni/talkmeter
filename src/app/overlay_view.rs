@@ -258,6 +258,7 @@ mod tests {
     };
     const FAILED: Overlay = Overlay::Failed {
         kind: FailureKind::Offline,
+        can_try_again: true,
     };
 
     struct Shown<'a> {
@@ -356,6 +357,29 @@ mod tests {
         let mut shown = open(READY, cx);
         shown.click("open-settings");
         assert_eq!(*shown.sent.borrow(), [Command::OpenSettings]);
+    }
+
+    #[gpui::test]
+    fn opening_the_settings_after_a_failure_leaves_the_buttons_working(cx: &mut TestAppContext) {
+        let mut shown = open(
+            Overlay::Failed {
+                kind: FailureKind::InvalidApiKey,
+                can_try_again: false,
+            },
+            cx,
+        );
+        assert!(shown.cx.debug_bounds("try-again").is_none());
+        shown.click("open-settings");
+        shown.click("open-settings");
+        shown.click("erase");
+        assert_eq!(
+            *shown.sent.borrow(),
+            [
+                Command::OpenSettings,
+                Command::OpenSettings,
+                Command::Dismiss
+            ]
+        );
     }
 
     #[gpui::test]

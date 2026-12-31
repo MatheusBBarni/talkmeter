@@ -269,6 +269,7 @@ mod tests {
         overlays
             .unbounded_send(Overlay::Failed {
                 kind: FailureKind::TimedOut,
+                can_try_again: true,
             })
             .unwrap();
         cx.run_until_parked();
