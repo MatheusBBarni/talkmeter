@@ -1,0 +1,36 @@
+[package]
+name = "talkmeter"
+version = "0.1.0"
+edition = "2024"
+description = "Dictation for macOS that shows what each phrase cost."
+license = "MIT"
+repository = "https://github.com/MatheusBBarni/talkmeter"
+publish = false
+
+[dependencies]
+dispatch2 = "0.3.1"
+env_logger = "0.11"
+futures = "0.3.34"
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders", "font-kit"] }
+handy-keys = "=0.3.6"
+log = "0.4.35"
+objc2 = "0.6.5"
+objc2-app-kit = "0.3.2"
+objc2-application-services = "0.3.2"
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-foundation = "0.3.2"
+raw-window-handle = "0.6.2"
+thiserror = "2.0.28"
+
+[dev-dependencies]
+gpui = { version = "=0.3.0", features = ["test-support"] }
+gpui_platform = { version = "=0.3.0", features = ["test-support"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+
+# GPUI only creates the macOS platform on the main thread, so this test brings
+# its own `main`.
+[[test]]
+name = "overlay_render"
+harness = false

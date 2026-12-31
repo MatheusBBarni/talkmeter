@@ -6,7 +6,9 @@ Talkmeter uses your own ElevenLabs API key and shows the credits spent right aft
 
 It is written in Rust with GPUI.
 
-**Status:** early development. There is nothing to run yet.
+**Status:** early development, not ready for daily use.
+For now the shortcut pastes a fixed sentence, to test the floating window and the paste.
+There is no microphone or transcription yet.
 
 ## License
 

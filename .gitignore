@@ -9,3 +9,5 @@
 *.m4a
 *.pem
 *.p12
+# Signing identity for local builds. It never goes in the repository.
+/signing.local

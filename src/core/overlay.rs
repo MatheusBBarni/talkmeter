@@ -1,0 +1,75 @@
+//! What the floating window shows.
+//!
+//! This is the contract between `core` and `app`: the core produces an
+//! [`Overlay`] and the app only draws it.
+
+use std::time::Duration;
+
+use super::cost::Cost;
+
+/// Answer to "is there a text field with the focus?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldStatus {
+    /// A text field that accepts a paste.
+    Active,
+    /// No text field, or a password field, which never gets a paste.
+    Inactive,
+    /// The app in front does not say.
+    Uncertain,
+}
+
+/// How the current recording ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenMode {
+    /// The user holds the shortcut and lets go to finish.
+    Hold,
+    /// Started with a double tap. One more tap finishes and `Esc` cancels.
+    HandsFree,
+}
+
+/// Why a transcription did not produce text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    InvalidApiKey,
+    OutOfCredits,
+    RateLimited,
+    Offline,
+    TimedOut,
+    Other,
+}
+
+/// State of the floating window.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Overlay {
+    Hidden,
+    Listening {
+        mode: ListenMode,
+        elapsed: Duration,
+        /// Microphone level, from 0.0 to 1.0.
+        level: f32,
+        /// First field check. Only a hint, the second check decides.
+        field: FieldStatus,
+    },
+    Transcribing {
+        /// The shortcut was pressed while busy, so say it was ignored.
+        shortcut_ignored: bool,
+    },
+    /// The text was pasted.
+    Pasted {
+        cost: Cost,
+        /// `None` until the history exists.
+        today: Option<Cost>,
+    },
+    /// The text is in the clipboard and the user has to paste it.
+    Copied {
+        cost: Cost,
+        today: Option<Cost>,
+    },
+    NothingRecognized {
+        cost: Cost,
+    },
+    /// The audio is still in memory and "Try again" is on offer.
+    Failed {
+        kind: FailureKind,
+    },
+}

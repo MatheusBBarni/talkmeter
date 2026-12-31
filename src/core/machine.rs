@@ -1,0 +1,580 @@
+//! The life of one phrase, from the shortcut to the paste.
+//!
+//! [`Machine`] is pure: an [`Event`] and the time it happened go in, and a list
+//! of [`Effect`]s comes out. It never reads a clock, so whoever drives it must
+//! call [`Machine::tick`] when [`Machine::next_deadline`] arrives.
+
+use std::time::{Duration, Instant};
+
+use super::cost::Cost;
+use super::overlay::{FailureKind, FieldStatus, ListenMode, Overlay};
+
+/// A press shorter than this is a tap. A longer one is a hold.
+pub const TAP_MAX: Duration = Duration::from_millis(300);
+/// The second press of a double tap comes at most this long after the first
+/// release.
+pub const DOUBLE_TAP_GAP: Duration = Duration::from_millis(300);
+/// A recording ends by itself after this long and goes to transcription.
+pub const RECORDING_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// How long the result of a phrase stays on screen.
+pub const RESULT_VISIBLE: Duration = Duration::from_secs(3);
+/// Interval between two updates of the time and the level while listening.
+pub const LISTENING_REFRESH: Duration = Duration::from_millis(50);
+
+/// What the keyboard did, already reduced to what matters here.
+///
+/// Which other key was pressed never gets this far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyInput {
+    /// Every key of the shortcut is now down.
+    ShortcutDown,
+    /// One of the keys of the shortcut was released.
+    ShortcutUp,
+    /// `Esc` on its own, with no modifier.
+    Escape,
+    /// Any other key, including `Esc` together with the shortcut.
+    Other,
+}
+
+/// Identifies one field check, so that a late answer is not mistaken for the
+/// current one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckId(u64);
+
+/// How putting the text in place ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// The effect did what it asked for.
+    Done,
+    /// The system refused the simulated key. The text is in the clipboard.
+    PermissionDenied,
+    /// The simulated key failed for another reason. The text is in the
+    /// clipboard.
+    KeyFailed,
+    /// Not even the clipboard took the text.
+    ClipboardFailed,
+}
+
+/// A system permission the app depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Permission {
+    Microphone,
+    Accessibility,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Key(KeyInput),
+    /// Microphone level, from 0.0 to 1.0.
+    Level(f32),
+    FieldChecked {
+        check: CheckId,
+        status: FieldStatus,
+    },
+    MicrophoneDenied,
+    Transcribed {
+        text: String,
+        cost: Cost,
+    },
+    TranscriptionFailed(FailureKind),
+    Delivered(Delivery),
+    /// The user asked to go on from where the last failure stopped.
+    TryAgain,
+    /// The user closed the message on screen.
+    Dismiss,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    Show(Overlay),
+    /// Start recording into a new capture.
+    StartCapture,
+    /// Stop recording and throw the capture away. Never touches the clip.
+    DiscardCapture,
+    /// Stop recording. The capture becomes the clip, replacing an older one.
+    FinishCapture,
+    /// Send the clip, once.
+    Transcribe,
+    /// Erase the clip from memory.
+    DropClip,
+    CheckField(CheckId),
+    /// Paste the text in the field with the focus.
+    Paste {
+        text: String,
+        /// Leave the text in the clipboard instead of restoring what was there.
+        keep_in_clipboard: bool,
+    },
+    /// Only put the text in the clipboard.
+    Copy {
+        text: String,
+    },
+    /// Keep a lone `Esc` from reaching the app in front, or stop doing so.
+    BlockEscape(bool),
+    OpenSystemSettings(Permission),
+}
+
+/// Where the fingers are during a recording.
+#[derive(Debug, Clone, Copy)]
+enum Gesture {
+    /// First press. Its length tells a hold from a tap.
+    FirstPress { since: Instant },
+    /// One tap so far. Another one makes a double tap.
+    AfterTap { released: Instant },
+    /// Second press. Its length tells a double tap from a hold.
+    SecondPress { since: Instant },
+    /// Listening with no key down.
+    HandsFree,
+    /// A new press while hands-free. It only counts as "finish" on the
+    /// release, because it may still become a combination of another app.
+    HandsFreePress,
+}
+
+impl Gesture {
+    fn mode(self) -> ListenMode {
+        match self {
+            Self::HandsFree | Self::HandsFreePress => ListenMode::HandsFree,
+            Self::FirstPress { .. } | Self::AfterTap { .. } | Self::SecondPress { .. } => {
+                ListenMode::Hold
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Recording {
+    started: Instant,
+    gesture: Gesture,
+    check: CheckId,
+    field: FieldStatus,
+    level: f32,
+    /// The failure this recording interrupted. What it kept is still there, and
+    /// the message comes back if this recording is discarded.
+    interrupted: Option<Failure>,
+}
+
+/// A text already paid for, on its way to a field.
+#[derive(Debug, Clone)]
+struct Phrase {
+    text: String,
+    cost: Cost,
+}
+
+#[derive(Debug, Clone)]
+struct Failure {
+    kind: FailureKind,
+    kept: Kept,
+}
+
+/// What a failure leaves to try again with.
+#[derive(Debug, Clone)]
+enum Kept {
+    /// There is no text yet. The clip has to be sent again.
+    Audio,
+    /// Only the delivery failed. Sending the audio again would charge twice.
+    Phrase(Phrase),
+}
+
+/// What happens between the end of the recording and the result.
+#[derive(Debug)]
+enum Step {
+    Transcribing,
+    Checking {
+        check: CheckId,
+        phrase: Phrase,
+    },
+    Delivering {
+        phrase: Phrase,
+        /// The text reached a field for sure, so there is nothing left to do.
+        certain: bool,
+    },
+}
+
+#[derive(Debug, Default)]
+enum Phase {
+    #[default]
+    Idle,
+    Recording(Recording),
+    Busy {
+        step: Step,
+        shortcut_ignored: bool,
+    },
+    Result {
+        overlay: Overlay,
+        until: Instant,
+    },
+    Failed(Failure),
+}
+
+/// The state machine.
+#[derive(Debug, Default)]
+pub struct Machine {
+    phase: Phase,
+    checks: u64,
+    /// The last overlay sent and when. `None` stands for `Hidden`.
+    shown: Option<(Overlay, Instant)>,
+}
+
+impl Machine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Applies an event that happened at `now`.
+    pub fn handle(&mut self, now: Instant, event: Event) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        self.expire(now, &mut effects);
+        self.apply(now, event, &mut effects);
+        self.refresh(now, &mut effects);
+        effects
+    }
+
+    /// Applies what depends only on the time.
+    pub fn tick(&mut self, now: Instant) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        self.expire(now, &mut effects);
+        self.refresh(now, &mut effects);
+        effects
+    }
+
+    /// When [`Machine::tick`] has to be called next. `None` means that nothing
+    /// is waiting and the app can sleep.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        match &self.phase {
+            Phase::Idle | Phase::Busy { .. } | Phase::Failed(_) => None,
+            Phase::Result { until, .. } => Some(*until),
+            Phase::Recording(recording) => {
+                let limit = recording.started + RECORDING_LIMIT;
+                let refresh = self.shown.as_ref().map(|(_, at)| *at + LISTENING_REFRESH);
+                let gap = match recording.gesture {
+                    // A second press at the very end of the gap still counts.
+                    Gesture::AfterTap { released } => {
+                        Some(released + DOUBLE_TAP_GAP + Duration::from_nanos(1))
+                    }
+                    _ => None,
+                };
+                [Some(limit), refresh, gap].into_iter().flatten().min()
+            }
+        }
+    }
+
+    fn expire(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        match &self.phase {
+            Phase::Recording(recording) => {
+                let lone_tap = matches!(
+                    recording.gesture,
+                    Gesture::AfterTap { released } if now > released + DOUBLE_TAP_GAP
+                );
+                if lone_tap {
+                    self.discard(effects);
+                } else if now >= recording.started + RECORDING_LIMIT {
+                    self.finish(effects);
+                }
+            }
+            Phase::Result { until, .. } if now >= *until => self.phase = Phase::Idle,
+            _ => {}
+        }
+    }
+
+    fn apply(&mut self, now: Instant, event: Event, effects: &mut Vec<Effect>) {
+        match event {
+            Event::Key(key) => self.key(now, key, effects),
+            Event::Level(level) => {
+                if let Phase::Recording(recording) = &mut self.phase {
+                    recording.level = level;
+                }
+            }
+            Event::FieldChecked { check, status } => self.field_checked(check, status, effects),
+            Event::MicrophoneDenied => {
+                if matches!(self.phase, Phase::Recording(_)) {
+                    self.discard(effects);
+                    effects.push(Effect::OpenSystemSettings(Permission::Microphone));
+                }
+            }
+            Event::Transcribed { text, cost } => self.transcribed(now, text, cost, effects),
+            Event::TranscriptionFailed(kind) => {
+                if self.is_transcribing() {
+                    self.phase = Phase::Failed(Failure {
+                        kind,
+                        kept: Kept::Audio,
+                    });
+                }
+            }
+            Event::Delivered(delivery) => self.delivered(now, delivery, effects),
+            Event::TryAgain => {
+                if let Phase::Failed(failure) = &self.phase {
+                    match failure.kept.clone() {
+                        Kept::Audio => self.transcribe(effects),
+                        Kept::Phrase(phrase) => self.deliver(phrase, effects),
+                    }
+                }
+            }
+            Event::Dismiss => match &self.phase {
+                Phase::Failed(failure) => {
+                    if matches!(failure.kept, Kept::Audio) {
+                        effects.push(Effect::DropClip);
+                    }
+                    self.phase = Phase::Idle;
+                }
+                Phase::Result { .. } => self.phase = Phase::Idle,
+                Phase::Idle | Phase::Recording(_) | Phase::Busy { .. } => {}
+            },
+        }
+    }
+
+    fn key(&mut self, now: Instant, key: KeyInput, effects: &mut Vec<Effect>) {
+        let recording = match &mut self.phase {
+            Phase::Recording(recording) => recording,
+            Phase::Busy {
+                shortcut_ignored, ..
+            } => {
+                *shortcut_ignored |= key == KeyInput::ShortcutDown;
+                return;
+            }
+            Phase::Idle | Phase::Result { .. } | Phase::Failed(_) => {
+                if key == KeyInput::ShortcutDown {
+                    self.start(now, effects);
+                }
+                return;
+            }
+        };
+
+        let is_tap = |since: Instant| now.saturating_duration_since(since) < TAP_MAX;
+        match (key, recording.gesture) {
+            (KeyInput::ShortcutDown, Gesture::AfterTap { .. }) => {
+                recording.gesture = Gesture::SecondPress { since: now };
+            }
+            (KeyInput::ShortcutDown, Gesture::HandsFree) => {
+                recording.gesture = Gesture::HandsFreePress;
+            }
+            (KeyInput::ShortcutDown, _) => {}
+
+            (KeyInput::ShortcutUp, Gesture::FirstPress { since }) if is_tap(since) => {
+                recording.gesture = Gesture::AfterTap { released: now };
+            }
+            (KeyInput::ShortcutUp, Gesture::SecondPress { since }) if is_tap(since) => {
+                recording.gesture = Gesture::HandsFree;
+                effects.push(Effect::BlockEscape(true));
+            }
+            (
+                KeyInput::ShortcutUp,
+                Gesture::FirstPress { .. } | Gesture::SecondPress { .. } | Gesture::HandsFreePress,
+            ) => self.finish(effects),
+            (KeyInput::ShortcutUp, Gesture::AfterTap { .. } | Gesture::HandsFree) => {}
+
+            // The user is typing somewhere while speaking.
+            (KeyInput::Other, Gesture::HandsFree) => {}
+            (KeyInput::Other | KeyInput::Escape, _) => self.discard(effects),
+        }
+    }
+
+    fn start(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        let interrupted = match std::mem::take(&mut self.phase) {
+            Phase::Failed(failure) => Some(failure),
+            _ => None,
+        };
+        effects.push(Effect::StartCapture);
+        let check = self.check_field(effects);
+        self.phase = Phase::Recording(Recording {
+            started: now,
+            gesture: Gesture::FirstPress { since: now },
+            check,
+            field: FieldStatus::Uncertain,
+            level: 0.0,
+            interrupted,
+        });
+    }
+
+    fn check_field(&mut self, effects: &mut Vec<Effect>) -> CheckId {
+        self.checks += 1;
+        let check = CheckId(self.checks);
+        effects.push(Effect::CheckField(check));
+        check
+    }
+
+    fn discard(&mut self, effects: &mut Vec<Effect>) {
+        self.release_escape(effects);
+        effects.push(Effect::DiscardCapture);
+        self.phase = match std::mem::take(&mut self.phase) {
+            Phase::Recording(Recording {
+                interrupted: Some(failure),
+                ..
+            }) => Phase::Failed(failure),
+            _ => Phase::Idle,
+        };
+    }
+
+    fn finish(&mut self, effects: &mut Vec<Effect>) {
+        self.release_escape(effects);
+        effects.push(Effect::FinishCapture);
+        self.transcribe(effects);
+    }
+
+    fn release_escape(&self, effects: &mut Vec<Effect>) {
+        if let Phase::Recording(recording) = &self.phase
+            && recording.gesture.mode() == ListenMode::HandsFree
+        {
+            effects.push(Effect::BlockEscape(false));
+        }
+    }
+
+    fn transcribe(&mut self, effects: &mut Vec<Effect>) {
+        effects.push(Effect::Transcribe);
+        self.set_step(Step::Transcribing);
+    }
+
+    /// Looks for the field again, because the user may have moved since the
+    /// last check. The answer decides how the text goes in.
+    fn deliver(&mut self, phrase: Phrase, effects: &mut Vec<Effect>) {
+        let check = self.check_field(effects);
+        self.set_step(Step::Checking { check, phrase });
+    }
+
+    fn set_step(&mut self, step: Step) {
+        let shortcut_ignored = matches!(
+            self.phase,
+            Phase::Busy {
+                shortcut_ignored: true,
+                ..
+            }
+        );
+        self.phase = Phase::Busy {
+            step,
+            shortcut_ignored,
+        };
+    }
+
+    fn is_transcribing(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Busy {
+                step: Step::Transcribing,
+                ..
+            }
+        )
+    }
+
+    fn transcribed(&mut self, now: Instant, text: String, cost: Cost, effects: &mut Vec<Effect>) {
+        if !self.is_transcribing() {
+            return;
+        }
+        effects.push(Effect::DropClip);
+        if text.trim().is_empty() {
+            self.show_result(now, Overlay::NothingRecognized { cost });
+            return;
+        }
+        self.deliver(Phrase { text, cost }, effects);
+    }
+
+    fn field_checked(&mut self, answered: CheckId, status: FieldStatus, effects: &mut Vec<Effect>) {
+        match &mut self.phase {
+            Phase::Recording(recording) if recording.check == answered => recording.field = status,
+            Phase::Busy {
+                step: Step::Checking { check, phrase },
+                ..
+            } if *check == answered => {
+                let phrase = phrase.clone();
+                let text = phrase.text.clone();
+                effects.push(match status {
+                    FieldStatus::Active => Effect::Paste {
+                        text,
+                        keep_in_clipboard: false,
+                    },
+                    FieldStatus::Uncertain => Effect::Paste {
+                        text,
+                        keep_in_clipboard: true,
+                    },
+                    FieldStatus::Inactive => Effect::Copy { text },
+                });
+                self.set_step(Step::Delivering {
+                    phrase,
+                    certain: status == FieldStatus::Active,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn delivered(&mut self, now: Instant, delivery: Delivery, effects: &mut Vec<Effect>) {
+        let Phase::Busy {
+            step: Step::Delivering { phrase, certain },
+            ..
+        } = &self.phase
+        else {
+            return;
+        };
+        let certain = *certain;
+        let cost = phrase.cost;
+        if delivery == Delivery::ClipboardFailed {
+            self.phase = Phase::Failed(Failure {
+                kind: FailureKind::Other,
+                kept: Kept::Phrase(phrase.clone()),
+            });
+            return;
+        }
+        if delivery == Delivery::PermissionDenied {
+            effects.push(Effect::OpenSystemSettings(Permission::Accessibility));
+        }
+        // The history will fill this in.
+        let today = None;
+        let overlay = if certain && delivery == Delivery::Done {
+            Overlay::Pasted { cost, today }
+        } else {
+            Overlay::Copied { cost, today }
+        };
+        self.show_result(now, overlay);
+    }
+
+    fn show_result(&mut self, now: Instant, overlay: Overlay) {
+        self.phase = Phase::Result {
+            overlay,
+            until: now + RESULT_VISIBLE,
+        };
+    }
+
+    fn overlay(&self, now: Instant) -> Overlay {
+        match &self.phase {
+            Phase::Idle => Overlay::Hidden,
+            Phase::Recording(recording) => Overlay::Listening {
+                mode: recording.gesture.mode(),
+                elapsed: now.saturating_duration_since(recording.started),
+                level: recording.level,
+                field: recording.field,
+            },
+            Phase::Busy {
+                shortcut_ignored, ..
+            } => Overlay::Transcribing {
+                shortcut_ignored: *shortcut_ignored,
+            },
+            Phase::Result { overlay, .. } => overlay.clone(),
+            Phase::Failed(failure) => Overlay::Failed { kind: failure.kind },
+        }
+    }
+
+    /// Sends the overlay when it changed. The time and the level alone are
+    /// worth one update every [`LISTENING_REFRESH`].
+    fn refresh(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        let next = self.overlay(now);
+        let changed = match (&self.shown, &next) {
+            (None, next) => *next != Overlay::Hidden,
+            (
+                Some((
+                    Overlay::Listening {
+                        mode: old_mode,
+                        field: old_field,
+                        ..
+                    },
+                    at,
+                )),
+                Overlay::Listening { mode, field, .. },
+            ) => old_mode != mode || old_field != field || now >= *at + LISTENING_REFRESH,
+            (Some((old, _)), next) => old != next,
+        };
+        if changed {
+            effects.push(Effect::Show(next.clone()));
+            self.shown = Some((next, now));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
