@@ -1,0 +1,11 @@
+/target/
+.DS_Store
+.env
+.env.*
+*.log
+# Speech recordings and keys never go in the repository.
+*.wav
+*.pcm
+*.m4a
+*.pem
+*.p12
