@@ -10,6 +10,7 @@ use crate::{
         cost::Cost,
         overlay::{FailureKind, FieldStatus, ListenMode},
     },
+    providers::KeyCheck,
     session::StartError,
 };
 
@@ -26,6 +27,123 @@ pub const TRY_AGAIN: &str = "Try again";
 /// These say what is lost, because there is no way back.
 pub const ERASE_AUDIO: &str = "Erase audio";
 pub const ERASE_TEXT: &str = "Erase text";
+
+pub const SETTINGS_TITLE: &str = "Talkmeter Settings";
+pub const API_KEY: &str = "ElevenLabs API key";
+/// Says where the audio goes before the user hands over a key.
+pub const AUDIO_NOTICE: &str = "Your audio goes to ElevenLabs to be transcribed, under your own \
+    account. Only Enterprise accounts can turn off its logs.";
+pub const KEYCHAIN_NOTICE: &str = "Talkmeter keeps the key in the macOS Keychain only.";
+pub const API_KEY_PLACEHOLDER: &str = "Paste your key here";
+pub const CREATE_KEY: &str = "Create a key on elevenlabs.io";
+pub const CREATE_KEY_URL: &str = "https://elevenlabs.io/app/developers/api-keys";
+pub const SAVE: &str = "Save";
+pub const SAVING: &str = "Saving...";
+pub const TEST_KEY: &str = "Test key";
+pub const TESTING_KEY: &str = "Testing...";
+pub const REPLACE: &str = "Replace";
+pub const REMOVE: &str = "Remove";
+pub const REMOVING: &str = "Removing...";
+pub const CANCEL: &str = "Cancel";
+pub const KEEP_KEY: &str = "Keep it";
+pub const REMOVE_QUESTION: &str = "Remove this key? You will need to paste it again to dictate.";
+/// A test sends no audio, so it must never sound like a promise.
+const NOT_A_PROMISE: &str =
+    "This test sends no audio, so it cannot tell if the key may transcribe.";
+
+pub fn saved_key(last4: Option<&str>) -> String {
+    match last4 {
+        Some(last4) => format!("Saved key ending in {last4}"),
+        None => "A key is saved".into(),
+    }
+}
+
+/// A short title and a line that explains it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub title: &'static str,
+    pub detail: String,
+}
+
+impl Notice {
+    fn new(title: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            title,
+            detail: detail.into(),
+        }
+    }
+}
+
+pub fn key_check(check: KeyCheck) -> Notice {
+    match check {
+        KeyCheck::Valid { balance } => Notice::new(
+            "ElevenLabs accepted this key",
+            match credits(balance.remaining() as f64) {
+                Some(credits) => format!("{credits} left. {NOT_A_PROMISE}"),
+                None => NOT_A_PROMISE.into(),
+            },
+        ),
+        KeyCheck::ValidWithoutBalance => Notice::new(
+            "Key accepted, but it cannot read your balance",
+            format!("Talkmeter will not show the balance. {NOT_A_PROMISE}"),
+        ),
+        KeyCheck::Invalid => Notice::new(
+            "ElevenLabs rejected this key",
+            "Check that you copied all of it, or create a new one.",
+        ),
+        KeyCheck::NetworkBlocked => Notice::new(
+            "ElevenLabs refused this connection",
+            "The key may only work from some networks. Check its settings on ElevenLabs.",
+        ),
+        KeyCheck::Offline => Notice::new(
+            "Could not reach ElevenLabs",
+            "Check your internet connection. We could not test the key.",
+        ),
+        KeyCheck::ServiceDown => Notice::new(
+            "ElevenLabs is having problems",
+            "We could not test the key. Try again in a few minutes.",
+        ),
+        KeyCheck::RateLimited => Notice::new(
+            "Too many requests",
+            "We could not test the key. Wait a moment and try again.",
+        ),
+        KeyCheck::Unexpected => Notice::new(
+            "ElevenLabs sent an answer we did not expect",
+            "We could not tell if the key works. Try again later.",
+        ),
+        KeyCheck::NoKey => key_missing(),
+        KeyCheck::KeychainFailed => keychain_failed(),
+    }
+}
+
+pub fn key_missing() -> Notice {
+    Notice::new(
+        "Add an API key to start dictating",
+        "Paste a key from your ElevenLabs account.",
+    )
+}
+
+pub fn not_a_key() -> Notice {
+    Notice::new(
+        "This does not look like an API key",
+        "A key has no spaces or accents. Copy it again from ElevenLabs.",
+    )
+}
+
+pub fn key_saved() -> Notice {
+    Notice::new("Key saved", "Test it to see if ElevenLabs accepts it.")
+}
+
+pub fn key_removed() -> Notice {
+    Notice::new("Key removed", "Add another one to dictate again.")
+}
+
+pub fn keychain_failed() -> Notice {
+    Notice::new(
+        "Could not use the macOS Keychain",
+        "Nothing was changed. Unlock the Keychain and try again, or paste your key again.",
+    )
+}
 
 /// Only an exact cost is bare. An unknown one never becomes a number.
 pub fn cost(cost: Cost) -> String {
@@ -115,6 +233,7 @@ pub fn how_to_finish(mode: ListenMode) -> &'static str {
 pub fn failure(kind: FailureKind) -> &'static str {
     match kind {
         FailureKind::InvalidApiKey => "Invalid API key",
+        FailureKind::MissingPermission => "This key cannot transcribe",
         FailureKind::OutOfCredits => "Out of credits",
         FailureKind::RateLimited => "Too many requests",
         FailureKind::Offline => "No internet connection",
@@ -138,6 +257,7 @@ pub fn start_error(error: &StartError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::balance::Balance;
 
     #[test]
     fn only_an_exact_cost_is_shown_bare() {
@@ -213,9 +333,79 @@ mod tests {
         assert_eq!(elapsed(Duration::from_secs(600)), "10:00");
     }
 
+    const EVERY_CHECK: [KeyCheck; 10] = [
+        KeyCheck::Valid { balance: BALANCE },
+        KeyCheck::ValidWithoutBalance,
+        KeyCheck::Invalid,
+        KeyCheck::NetworkBlocked,
+        KeyCheck::Offline,
+        KeyCheck::ServiceDown,
+        KeyCheck::RateLimited,
+        KeyCheck::Unexpected,
+        KeyCheck::NoKey,
+        KeyCheck::KeychainFailed,
+    ];
+    const BALANCE: Balance = Balance {
+        used: 1_000,
+        limit: 13_345,
+        renews_at: None,
+    };
+
+    #[test]
+    fn every_key_check_has_its_own_text_and_only_one_says_rejected() {
+        let mut titles: Vec<_> = EVERY_CHECK.map(|check| key_check(check).title).into();
+        titles.sort_unstable();
+        titles.dedup();
+        assert_eq!(titles.len(), EVERY_CHECK.len());
+        for check in EVERY_CHECK {
+            let says_rejected = key_check(check).title.contains("rejected");
+            assert_eq!(says_rejected, check == KeyCheck::Invalid, "{check:?}");
+        }
+    }
+
+    #[test]
+    fn an_accepted_key_shows_the_balance_and_promises_nothing_else() {
+        let valid = key_check(KeyCheck::Valid { balance: BALANCE });
+        assert!(valid.detail.starts_with("12,345 credits left. "));
+        for accepted in [
+            KeyCheck::Valid { balance: BALANCE },
+            KeyCheck::ValidWithoutBalance,
+        ] {
+            assert!(
+                key_check(accepted)
+                    .detail
+                    .contains("cannot tell if the key may transcribe")
+            );
+        }
+        let overdrawn = Balance {
+            used: 2,
+            limit: 1,
+            renews_at: None,
+        };
+        assert!(
+            !key_check(KeyCheck::Valid { balance: overdrawn })
+                .detail
+                .contains("credit")
+        );
+    }
+
+    #[test]
+    fn a_saved_key_shows_only_how_it_ends() {
+        assert_eq!(saved_key(Some("1234")), "Saved key ending in 1234");
+        assert_eq!(saved_key(None), "A key is saved");
+    }
+
     #[test]
     fn every_failure_has_its_own_text() {
         assert_eq!(failure(FailureKind::InvalidApiKey), "Invalid API key");
+        assert_eq!(
+            failure(FailureKind::MissingPermission),
+            "This key cannot transcribe"
+        );
+        assert_eq!(
+            failure(FailureKind::NotDelivered),
+            "Could not copy the text"
+        );
         assert_eq!(failure(FailureKind::OutOfCredits), "Out of credits");
         assert_eq!(failure(FailureKind::RateLimited), "Too many requests");
         assert_eq!(failure(FailureKind::Offline), "No internet connection");

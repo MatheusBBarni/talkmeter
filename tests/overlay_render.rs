@@ -218,6 +218,7 @@ fn states() -> Vec<(&'static str, Overlay)> {
             },
         ),
         ("failed-invalid-key", failed(FailureKind::InvalidApiKey)),
+        ("failed-permission", failed(FailureKind::MissingPermission)),
         ("failed-out-of-credits", failed(FailureKind::OutOfCredits)),
         ("failed-rate-limited", failed(FailureKind::RateLimited)),
         ("failed-offline", failed(FailureKind::Offline)),

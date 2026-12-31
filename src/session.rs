@@ -5,19 +5,26 @@
 //! asking other apps about their fields, and pasting.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
+use futures::future::BoxFuture;
 use handy_keys::Modifiers;
 use objc2::rc::autoreleasepool;
 
 use crate::core::cost::Cost;
+pub use crate::core::machine::KeyProblem;
 use crate::core::machine::{CheckId, Delivery, Effect, Event, Machine, Permission};
 use crate::core::overlay::{FieldStatus, Overlay};
 use crate::focus;
 use crate::hotkey::{self, EscapeBlock, Listening, OwnKeys};
 use crate::paste::{Clipboard, CommandV, Paster};
+use crate::providers::elevenlabs::ElevenLabs;
+use crate::providers::{ApiKey, KeyCheck, KeyStore, KeyStoreError, SavedKey};
+use crate::storage::{Keychain, Keys};
 
 /// What the user can ask from the floating window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +47,9 @@ pub struct Options {
     /// How long the app in front has to read the clipboard before the previous
     /// content comes back.
     pub restore_delay: Duration,
+    /// Refuse to listen while no API key is saved. Off for as long as
+    /// [`Options::text`] stands in for the provider, which needs no key.
+    pub require_key: bool,
 }
 
 impl Default for Options {
@@ -48,6 +58,7 @@ impl Default for Options {
             text: "Hello from Talkmeter.".into(),
             shortcut: Modifiers::CMD | Modifiers::OPT,
             restore_delay: Duration::from_millis(500),
+            require_key: false,
         }
     }
 }
@@ -61,10 +72,13 @@ pub enum StartError {
 }
 
 /// A running session.
-#[derive(Debug)]
 pub struct Session {
     /// What the floating window shows. It starts hidden.
     pub overlays: UnboundedReceiver<Overlay>,
+    /// Sent once for each dictation that cannot go on because of the API key.
+    pub key_problems: UnboundedReceiver<KeyProblem>,
+    /// Saving or removing the key here also reaches the session.
+    pub keys: Arc<dyn KeyStore>,
     pub commands: Commands,
     /// Keep it for as long as the app runs.
     pub guard: Guard,
@@ -130,6 +144,15 @@ pub fn start(options: Options) -> Result<Session, StartError> {
         handy_keys::Error::AccessibilityNotGranted => StartError::AccessibilityNotGranted,
         error => StartError::Listener(error.to_string()),
     })?;
+    let keys = Keys::new(
+        Arc::new(Keychain::default()),
+        Arc::new(|key| async move { ElevenLabs::new(key).check_key().await }.boxed()),
+    );
+    let keys: Arc<dyn KeyStore> = if options.require_key {
+        WatchedKeys::start(Arc::new(keys), inbox.clone())
+    } else {
+        Arc::new(keys)
+    };
     let text = options.text;
     let ports = Ports {
         field: Box::new(focus::field_status),
@@ -147,7 +170,7 @@ pub fn start(options: Options) -> Result<Session, StartError> {
         }),
         open_settings: Box::new(open_settings),
     };
-    Ok(spawn(ports, inbox, messages, Some(listening)))
+    Ok(spawn(ports, keys, inbox, messages, Some(listening)))
 }
 
 #[derive(Debug)]
@@ -186,6 +209,71 @@ struct Ports {
     open_settings: Box<dyn FnMut(Permission) + Send>,
 }
 
+/// Tells the state machine whether there is an API key.
+struct WatchedKeys {
+    keys: Arc<dyn KeyStore>,
+    inbox: Inbox,
+    /// Held from the change to its report, so that reports keep the order of
+    /// the changes.
+    order: Mutex<()>,
+}
+
+impl WatchedKeys {
+    /// Looks for a saved key on another thread, because the keychain may stop
+    /// to ask the user.
+    fn start(keys: Arc<dyn KeyStore>, inbox: Inbox) -> Arc<Self> {
+        let watched = Arc::new(Self {
+            keys,
+            inbox,
+            order: Mutex::new(()),
+        });
+        let first = Arc::clone(&watched);
+        thread::spawn(move || {
+            // When the keychain fails nobody knows whether there is a key, so
+            // the request itself will find out.
+            let _ = first.saved();
+        });
+        watched
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ()> {
+        // There is nothing inside that a panic could have broken.
+        self.order.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn report(&self, saved: bool) {
+        self.inbox.event(Event::ApiKey { saved });
+    }
+}
+
+impl KeyStore for WatchedKeys {
+    fn saved(&self) -> Result<Option<SavedKey>, KeyStoreError> {
+        let _order = self.lock();
+        let saved = self.keys.saved()?;
+        // The key may have changed outside the app.
+        self.report(saved.is_some());
+        Ok(saved)
+    }
+
+    fn save(&self, key: ApiKey) -> Result<SavedKey, KeyStoreError> {
+        let _order = self.lock();
+        let saved = self.keys.save(key)?;
+        self.report(true);
+        Ok(saved)
+    }
+
+    fn remove(&self) -> Result<(), KeyStoreError> {
+        let _order = self.lock();
+        self.keys.remove()?;
+        self.report(false);
+        Ok(())
+    }
+
+    fn check(&self, key: Option<ApiKey>) -> BoxFuture<'static, KeyCheck> {
+        self.keys.check(key)
+    }
+}
+
 enum PasteJob {
     Paste {
         text: String,
@@ -198,15 +286,19 @@ enum PasteJob {
 
 fn spawn(
     ports: Ports,
+    keys: Arc<dyn KeyStore>,
     inbox: Inbox,
     messages: Receiver<Message>,
     listening: Option<Listening>,
 ) -> Session {
     let (sender, overlays) = futures::channel::mpsc::unbounded();
+    let (problems, key_problems) = futures::channel::mpsc::unbounded();
     let own = inbox.clone();
-    let thread = thread::spawn(move || run(ports, &own, &messages, &sender));
+    let thread = thread::spawn(move || run(ports, &own, &messages, &sender, &problems));
     Session {
         overlays,
+        key_problems,
+        keys,
         commands: Commands(inbox.clone()),
         guard: Guard {
             inbox,
@@ -221,6 +313,7 @@ fn run(
     inbox: &Inbox,
     messages: &Receiver<Message>,
     overlays: &UnboundedSender<Overlay>,
+    key_problems: &UnboundedSender<KeyProblem>,
 ) {
     let Ports {
         field,
@@ -259,6 +352,9 @@ fn run(
                 Effect::BlockEscape(on) => escape.set(on),
                 Effect::Transcribe => transcribe(inbox.clone()),
                 Effect::OpenSystemSettings(permission) => open_settings(permission),
+                Effect::ReportKeyProblem(problem) => {
+                    drop(key_problems.unbounded_send(problem));
+                }
                 // There is no microphone yet, so there is no audio to manage.
                 Effect::StartCapture
                 | Effect::DiscardCapture

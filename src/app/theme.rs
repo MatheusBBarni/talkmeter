@@ -14,6 +14,14 @@ pub struct Theme {
     pub button: Rgba,
     pub button_hover: Rgba,
     pub button_pressed: Rgba,
+    /// Fields, focus rings and the main button.
+    pub field: Rgba,
+    pub border: Rgba,
+    pub accent: Rgba,
+    pub accent_hover: Rgba,
+    pub accent_pressed: Rgba,
+    pub on_accent: Rgba,
+    pub selection: Rgba,
     recording: Rgba,
     working: Rgba,
     done: Rgba,
@@ -31,6 +39,13 @@ impl Theme {
             button: rgb(0xe9e9ed),
             button_hover: rgb(0xdedee3),
             button_pressed: rgb(0xd0d0d7),
+            field: rgb(0xffffff),
+            border: rgb(0x8c8c94),
+            accent: rgb(0x1769d2),
+            accent_hover: rgb(0x125bb8),
+            accent_pressed: rgb(0x0e4d9d),
+            on_accent: rgb(0xffffff),
+            selection: rgb(0xb9d6f8),
             recording: rgb(0xd92d20),
             working: rgb(0x1769d2),
             done: rgb(0x1c7f3e),
@@ -48,6 +63,13 @@ impl Theme {
             button: rgb(0x3a3a3f),
             button_hover: rgb(0x47474d),
             button_pressed: rgb(0x55555c),
+            field: rgb(0x1a1a1c),
+            border: rgb(0x7c7c84),
+            accent: rgb(0x6cabff),
+            accent_hover: rgb(0x86baff),
+            accent_pressed: rgb(0x9fc8ff),
+            on_accent: rgb(0x10233c),
+            selection: rgb(0x2c4a70),
             recording: rgb(0xff6b61),
             working: rgb(0x6cabff),
             done: rgb(0x55cc7c),
@@ -103,6 +125,22 @@ mod tests {
             for button in [theme.button, theme.button_hover, theme.button_pressed] {
                 assert!(contrast(theme.text, button) >= 4.5);
             }
+        }
+    }
+
+    #[test]
+    fn fields_and_buttons_are_readable_in_both_appearances() {
+        for theme in [Theme::light(), Theme::dark()] {
+            for text in [theme.text, theme.muted_text] {
+                assert!(contrast(text, theme.field) >= 4.5);
+            }
+            assert!(contrast(theme.text, theme.selection) >= 4.5);
+            for button in [theme.accent, theme.accent_hover, theme.accent_pressed] {
+                assert!(contrast(theme.on_accent, button) >= 4.5);
+            }
+            // The link is text, and the border and the focus ring are shapes.
+            assert!(contrast(theme.accent, theme.background) >= 4.5);
+            assert!(contrast(theme.border, theme.background) >= 3.0);
         }
     }
 

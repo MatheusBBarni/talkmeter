@@ -38,6 +38,7 @@ Not proven yet:
 - That any of the three values matches the request log in the ElevenLabs dashboard.
 - How long `character_count` takes to change after a request.
 - That the real service accepts our request and answers the way our local fake server does.
+- That `no_verbatim` removes hesitations in Portuguese and leaves alone real words that sound like them, such as "um" and "é".
 
 ## 2026-12-31: GPUI
 
@@ -139,3 +140,24 @@ Status: tested with private pasteboards, never with the real clipboard.
 - A second press held for 300 ms or more becomes a hold.
 - In hands-free mode the recording ends when the new tap is released, not when it is pressed. That leaves time to see that `Command + Option + Esc` is for another app.
 - A lone tap after a failure does not lose the audio or the text that was kept.
+
+## 2026-12-31: hesitations stay out of the text
+
+Status: read, not tried with the real service.
+
+- `no_verbatim` is on by default, so sounds such as "hmmm" should not reach the text. The [speech-to-text reference](https://elevenlabs.io/docs/api-reference/speech-to-text/convert) says it removes filler words, false starts and non-speech sounds, and lists `scribe_v3` as supported.
+- It can be turned off in the settings, and then the text comes out as it was spoken.
+- We do not filter words ourselves. "Um" is a hesitation in English and a word in Portuguese, so a list would damage correct text.
+- When nothing is left after the hesitations, the app pastes nothing, leaves the clipboard alone and still shows the cost, because the request was charged.
+
+## 2026-12-31: where the API key lives and how it is tested
+
+Status: tested with a local fake server and a fake keychain. The real Keychain and the real service have not been tried.
+
+- The key is saved only in the login keychain, with [`keyring`](https://docs.rs/keyring/4.2.0/keyring/) 4.2.0, under the bundle identifier. The settings window gets back the last four characters and nothing else.
+- "Test key" reads the balance with [`GET /v1/user/subscription`](https://elevenlabs.io/docs/api-reference/user/subscription/get). It sends no audio, so it should cost nothing. It does not prove that the key can transcribe, and the window does not claim that.
+- A key that works but cannot read the balance gets its own message, because it is not an invalid key.
+- Requests go through [`reqwest`](https://docs.rs/reqwest/0.13.6/reqwest/struct.ClientBuilder.html) with retries and redirects turned off. A retry could be charged twice, and a redirect would take the `xi-api-key` header to another address.
+- Our errors never repeat what the server, the HTTP client or the keychain said, because any of them could contain the key. A test collects the logs of the whole process and looks for it.
+- While the app still pastes a fixed sentence, it does not ask for a key. That turns on together with the microphone. Until then nothing in the app opens the settings window.
+- Still to be checked: whether macOS asks for access to the saved key again after each build.

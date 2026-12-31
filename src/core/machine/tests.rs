@@ -698,8 +698,10 @@ fn a_new_recording_can_start_while_the_result_is_on_screen() {
 
 // RF-11 and the table of situations: failures.
 
-const FAILURES: [FailureKind; 6] = [
+/// Every one the provider can cause.
+const FAILURES: [FailureKind; 7] = [
     FailureKind::InvalidApiKey,
+    FailureKind::MissingPermission,
     FailureKind::OutOfCredits,
     FailureKind::RateLimited,
     FailureKind::Offline,
@@ -791,4 +793,133 @@ fn an_answer_nobody_waits_for_is_ignored() {
         .fail(FailureKind::Offline)
         .delivered(Delivery::Done);
     assert_eq!(rig.log, []);
+}
+
+// The API key: missing, rejected and replaced.
+
+const MISSING: Effect = Effect::ReportKeyProblem(KeyProblem::Missing);
+const REJECTED: Effect = Effect::ReportKeyProblem(KeyProblem::Rejected);
+
+fn rig_without_a_key() -> Rig {
+    let mut rig = Rig::new();
+    rig.send(Event::ApiKey { saved: false });
+    assert_eq!(rig.log, []);
+    rig
+}
+
+#[test]
+fn without_a_key_a_hold_records_nothing_and_is_reported_on_the_release() {
+    let mut rig = rig_without_a_key();
+    rig.hold_and_release().wait(1_000);
+    assert_eq!(rig.log, [MISSING]);
+    assert_eq!(rig.machine.next_deadline(), None);
+}
+
+#[test]
+fn without_a_key_a_double_tap_is_reported() {
+    let mut rig = rig_without_a_key();
+    rig.double_tap().wait(1_000);
+    assert_eq!(rig.log, [MISSING]);
+}
+
+#[test]
+fn every_new_try_without_a_key_is_reported() {
+    let mut rig = rig_without_a_key();
+    rig.hold_and_release().wait(1_000).hold_and_release();
+    assert_eq!(rig.log, [MISSING, MISSING]);
+}
+
+#[test]
+fn without_a_key_a_lone_tap_does_nothing() {
+    let mut rig = rig_without_a_key();
+    rig.tap().wait(1_000).tap().wait(1_000);
+    assert_eq!(rig.log, []);
+    assert_eq!(rig.machine.next_deadline(), None);
+}
+
+#[test]
+fn without_a_key_a_combination_of_another_app_is_not_reported() {
+    for held in [100, 2_000] {
+        for key in [KeyInput::Escape, KeyInput::Other] {
+            let mut rig = rig_without_a_key();
+            rig.down().wait(held).send(Event::Key(key));
+            rig.wait(500).up().wait(1_000);
+            assert_eq!(rig.log, [], "{key:?} after {held} ms");
+        }
+    }
+}
+
+#[test]
+fn hearing_twice_about_the_key_changes_nothing() {
+    let mut rig = Rig::new();
+    rig.down().wait(HELD_MS).send(Event::ApiKey { saved: true });
+    rig.send(Event::ApiKey { saved: true }).up();
+    rig.sent_once();
+    rig.send(Event::ApiKey { saved: false })
+        .send(Event::ApiKey { saved: false });
+    assert_eq!(rig.screen(), TRANSCRIBING);
+}
+
+#[test]
+fn the_next_press_after_saving_a_key_records() {
+    let mut rig = rig_without_a_key();
+    rig.down().wait(HELD_MS).send(Event::ApiKey { saved: true });
+    rig.up().wait(1_000);
+    assert_eq!(rig.log, [], "this press began without a key");
+    rig.hold_and_release();
+    rig.sent_once();
+}
+
+#[test]
+fn a_rejected_key_is_reported_once_and_the_audio_waits_for_the_new_one() {
+    let rejected = Overlay::Failed {
+        kind: FailureKind::InvalidApiKey,
+    };
+    let mut rig = Rig::new();
+    rig.hold_and_release().fail(FailureKind::InvalidApiKey);
+    rig.saw(REJECTED);
+    // Giving up on a new phrase brings the message back, but not the window.
+    rig.wait(1_000).down().wait(100).other_key().up();
+    assert_eq!(rig.screen(), rejected);
+    rig.wait(1_000).tap().wait(1_000);
+    assert_eq!(rig.screen(), rejected);
+    rig.saw(REJECTED);
+    rig.send(Event::ApiKey { saved: true });
+    assert_eq!(rig.screen(), rejected);
+    rig.send(Event::TryAgain);
+    assert_eq!(rig.count(&Effect::Transcribe), 2);
+    rig.never(Effect::DropClip);
+}
+
+#[test]
+fn only_a_rejected_key_is_reported() {
+    for kind in FAILURES {
+        let mut rig = Rig::new();
+        rig.hold_and_release().fail(kind);
+        let reported = usize::from(kind == FailureKind::InvalidApiKey);
+        assert_eq!(rig.count(&REJECTED), reported, "{kind:?}");
+        rig.never(MISSING);
+    }
+}
+
+#[test]
+fn removing_the_key_does_not_cost_the_audio_of_a_failure() {
+    let mut rig = Rig::new();
+    rig.hold_and_release().fail(FailureKind::Offline);
+    rig.send(Event::ApiKey { saved: false })
+        .send(Event::TryAgain);
+    rig.saw(MISSING);
+    rig.saw(Effect::Transcribe);
+    rig.wait(1_000).hold_and_release();
+    assert_eq!(rig.count(&MISSING), 2);
+    assert_eq!(
+        rig.screen(),
+        Overlay::Failed {
+            kind: FailureKind::Offline
+        }
+    );
+    rig.never(Effect::DropClip);
+    rig.send(Event::ApiKey { saved: true })
+        .send(Event::TryAgain);
+    assert_eq!(rig.count(&Effect::Transcribe), 2);
 }

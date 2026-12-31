@@ -106,6 +106,7 @@ fn every_state(overlays: &UnboundedSender<Overlay>) {
     show(overlays, Overlay::NothingRecognized { cost }, STAY);
     for kind in [
         FailureKind::InvalidApiKey,
+        FailureKind::MissingPermission,
         FailureKind::OutOfCredits,
         FailureKind::RateLimited,
         FailureKind::Offline,

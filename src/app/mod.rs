@@ -1,35 +1,52 @@
 //! Everything the user sees and touches, in GPUI.
 
+pub mod api_key_form;
 pub mod content;
 pub mod overlay_view;
 pub mod overlay_window;
 pub mod panel;
+pub mod secret_field;
+pub mod settings_window;
 pub mod strings;
 pub mod theme;
 
 use std::{rc::Rc, time::Duration};
 
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use gpui::{App, QuitMode, WindowingRequest};
 use objc2::MainThreadMarker;
 
-use crate::{core::overlay::Overlay, session::Command};
+use crate::{
+    core::overlay::Overlay,
+    session::{Command, KeyProblem, Session},
+};
+use api_key_form::Reason;
 use overlay_window::OverlayWindow;
 use panel::KeyboardOwner;
+use settings_window::Settings;
 
-/// Runs the interface on the main thread, until `overlays` ends.
-///
-/// `on_command` receives what the user asks for by clicking. It runs on the
-/// UI thread, so it must only hand the command over.
-///
-/// `guard` is dropped when the app quits. AppKit ends the process without
-/// coming back here, so a local variable in `main` would never be dropped.
-pub fn run(
-    overlays: impl Stream<Item = Overlay> + Unpin + 'static,
-    on_command: impl Fn(Command) + 'static,
-    guard: impl Sized + 'static,
-) {
-    start(overlays, on_command, |cx| {
+/// Runs the interface on the main thread, until the session ends.
+pub fn run(session: Session) {
+    let Session {
+        overlays,
+        key_problems,
+        keys,
+        commands,
+        guard,
+    } = session;
+    let on_command = move |command| commands.send(command);
+    start(overlays, on_command, move |cx| {
+        settings_window::bind_keys(cx);
+        let reasons = key_problems.map(|problem| match problem {
+            KeyProblem::Missing => Reason::KeyMissing,
+            KeyProblem::Rejected => Reason::KeyRejected,
+        });
+        let settings = Settings::new(keys);
+        cx.spawn(async move |cx| settings.follow(reasons, cx).await)
+            .detach();
+
+        // AppKit ends the process without coming back to `main`, so a local
+        // variable over there would never be dropped.
         let mut guard = Some(guard);
         cx.on_app_quit(move |_| {
             guard.take();
@@ -39,9 +56,11 @@ pub fn run(
     });
 }
 
-/// Like [`run`], and tells `probe` every second who has the keyboard while
-/// the floating window is open. It is how we prove that the window does not
-/// take the focus.
+/// Runs only the floating window, and tells `probe` every second who has the
+/// keyboard while it is open. It is how we prove that it takes no focus.
+///
+/// `on_command` receives what the user asks for by clicking. It runs on the
+/// UI thread, so it must only hand the command over.
 pub fn run_with_probe(
     overlays: impl Stream<Item = Overlay> + Unpin + 'static,
     on_command: impl Fn(Command) + 'static,

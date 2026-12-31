@@ -31,6 +31,8 @@ pub enum ListenMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
     InvalidApiKey,
+    /// The key works, but may not transcribe.
+    MissingPermission,
     OutOfCredits,
     RateLimited,
     Offline,

@@ -62,6 +62,15 @@ pub enum Permission {
     Accessibility,
 }
 
+/// Why a dictation cannot go on because of the API key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyProblem {
+    /// None is saved, so nothing was recorded.
+    Missing,
+    /// The provider refused it. The audio is kept.
+    Rejected,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Key(KeyInput),
@@ -82,6 +91,11 @@ pub enum Event {
     TryAgain,
     /// The user closed the message on screen.
     Dismiss,
+    /// An API key was saved or removed. The machine starts out trusting that
+    /// there is one.
+    ApiKey {
+        saved: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -111,6 +125,9 @@ pub enum Effect {
     /// Keep a lone `Esc` from reaching the app in front, or stop doing so.
     BlockEscape(bool),
     OpenSystemSettings(Permission),
+    /// Take the user to the field of the API key. Sent once for each dictation
+    /// that stopped because of it.
+    ReportKeyProblem(KeyProblem),
 }
 
 /// Where the fingers are during a recording.
@@ -194,6 +211,15 @@ enum Phase {
     #[default]
     Idle,
     Recording(Recording),
+    /// The shortcut is in use, but there is no API key and so no recording.
+    ///
+    /// The gesture is still followed, because `Command + Option` may turn out
+    /// to be a combination of another app, and that must not open a window. For
+    /// the same reason a hold only counts on the release.
+    NoKey {
+        gesture: Gesture,
+        interrupted: Option<Failure>,
+    },
     Busy {
         step: Step,
         shortcut_ignored: bool,
@@ -205,11 +231,18 @@ enum Phase {
     Failed(Failure),
 }
 
+/// The first moment that is too late for a second tap. A press at the very end
+/// of the gap still counts.
+fn gap_after(released: Instant) -> Instant {
+    released + DOUBLE_TAP_GAP + Duration::from_nanos(1)
+}
+
 /// The state machine.
 #[derive(Debug, Default)]
 pub struct Machine {
     phase: Phase,
     checks: u64,
+    key_missing: bool,
     /// The last overlay sent and when. `None` stands for `Hidden`.
     shown: Option<(Overlay, Instant)>,
 }
@@ -241,15 +274,16 @@ impl Machine {
     pub fn next_deadline(&self) -> Option<Instant> {
         match &self.phase {
             Phase::Idle | Phase::Busy { .. } | Phase::Failed(_) => None,
+            Phase::NoKey { gesture, .. } => match gesture {
+                Gesture::AfterTap { released } => Some(gap_after(*released)),
+                _ => None,
+            },
             Phase::Result { until, .. } => Some(*until),
             Phase::Recording(recording) => {
                 let limit = recording.started + RECORDING_LIMIT;
                 let refresh = self.shown.as_ref().map(|(_, at)| *at + LISTENING_REFRESH);
                 let gap = match recording.gesture {
-                    // A second press at the very end of the gap still counts.
-                    Gesture::AfterTap { released } => {
-                        Some(released + DOUBLE_TAP_GAP + Duration::from_nanos(1))
-                    }
+                    Gesture::AfterTap { released } => Some(gap_after(released)),
                     _ => None,
                 };
                 [Some(limit), refresh, gap].into_iter().flatten().min()
@@ -270,6 +304,10 @@ impl Machine {
                     self.finish(effects);
                 }
             }
+            Phase::NoKey {
+                gesture: Gesture::AfterTap { released },
+                ..
+            } if now > *released + DOUBLE_TAP_GAP => self.forget_gesture(),
             Phase::Result { until, .. } if now >= *until => self.phase = Phase::Idle,
             _ => {}
         }
@@ -293,6 +331,9 @@ impl Machine {
             Event::Transcribed { text, cost } => self.transcribed(now, text, cost, effects),
             Event::TranscriptionFailed(kind) => {
                 if self.is_transcribing() {
+                    if kind == FailureKind::InvalidApiKey {
+                        effects.push(Effect::ReportKeyProblem(KeyProblem::Rejected));
+                    }
                     self.phase = Phase::Failed(Failure {
                         kind,
                         kept: Kept::Audio,
@@ -303,6 +344,9 @@ impl Machine {
             Event::TryAgain => {
                 if let Phase::Failed(failure) = &self.phase {
                     match failure.kept.clone() {
+                        Kept::Audio if self.key_missing => {
+                            effects.push(Effect::ReportKeyProblem(KeyProblem::Missing));
+                        }
                         Kept::Audio => self.transcribe(effects),
                         Kept::Phrase(phrase) => self.deliver(phrase, effects),
                     }
@@ -316,14 +360,24 @@ impl Machine {
                     self.phase = Phase::Idle;
                 }
                 Phase::Result { .. } => self.phase = Phase::Idle,
-                Phase::Idle | Phase::Recording(_) | Phase::Busy { .. } => {}
+                Phase::Idle | Phase::Recording(_) | Phase::NoKey { .. } | Phase::Busy { .. } => {}
             },
+            Event::ApiKey { saved } => {
+                self.key_missing = !saved;
+                if matches!(self.phase, Phase::NoKey { .. }) {
+                    self.forget_gesture();
+                }
+            }
         }
     }
 
     fn key(&mut self, now: Instant, key: KeyInput, effects: &mut Vec<Effect>) {
         let recording = match &mut self.phase {
             Phase::Recording(recording) => recording,
+            Phase::NoKey { .. } => {
+                self.key_without_api_key(now, key, effects);
+                return;
+            }
             Phase::Busy {
                 shortcut_ignored, ..
             } => {
@@ -372,6 +426,13 @@ impl Machine {
             Phase::Failed(failure) => Some(failure),
             _ => None,
         };
+        if self.key_missing {
+            self.phase = Phase::NoKey {
+                gesture: Gesture::FirstPress { since: now },
+                interrupted,
+            };
+            return;
+        }
         effects.push(Effect::StartCapture);
         let check = self.check_field(effects);
         self.phase = Phase::Recording(Recording {
@@ -382,6 +443,41 @@ impl Machine {
             level: 0.0,
             interrupted,
         });
+    }
+
+    /// The same gestures as a recording, but all they do is ask for the key.
+    fn key_without_api_key(&mut self, now: Instant, key: KeyInput, effects: &mut Vec<Effect>) {
+        let Phase::NoKey { gesture, .. } = &mut self.phase else {
+            return;
+        };
+        match (key, *gesture) {
+            (KeyInput::ShortcutDown, Gesture::AfterTap { .. }) => {
+                *gesture = Gesture::SecondPress { since: now };
+            }
+            (KeyInput::ShortcutUp, Gesture::FirstPress { since })
+                if now.saturating_duration_since(since) < TAP_MAX =>
+            {
+                *gesture = Gesture::AfterTap { released: now };
+            }
+            (KeyInput::ShortcutUp, Gesture::FirstPress { .. } | Gesture::SecondPress { .. }) => {
+                effects.push(Effect::ReportKeyProblem(KeyProblem::Missing));
+                self.forget_gesture();
+            }
+            (KeyInput::ShortcutDown | KeyInput::ShortcutUp, _) => {}
+            // The shortcut was part of a combination of another app.
+            (KeyInput::Other | KeyInput::Escape, _) => self.forget_gesture(),
+        }
+    }
+
+    /// Goes back to what was there before the shortcut.
+    fn forget_gesture(&mut self) {
+        self.phase = match std::mem::take(&mut self.phase) {
+            Phase::NoKey {
+                interrupted: Some(failure),
+                ..
+            } => Phase::Failed(failure),
+            _ => Phase::Idle,
+        };
     }
 
     fn check_field(&mut self, effects: &mut Vec<Effect>) -> CheckId {
@@ -534,6 +630,11 @@ impl Machine {
     fn overlay(&self, now: Instant) -> Overlay {
         match &self.phase {
             Phase::Idle => Overlay::Hidden,
+            Phase::NoKey {
+                interrupted: Some(failure),
+                ..
+            } => Overlay::Failed { kind: failure.kind },
+            Phase::NoKey { .. } => Overlay::Hidden,
             Phase::Recording(recording) => Overlay::Listening {
                 mode: recording.gesture.mode(),
                 elapsed: now.saturating_duration_since(recording.started),

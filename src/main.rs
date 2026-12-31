@@ -14,11 +14,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let commands = session.commands;
-    app::run(
-        session.overlays,
-        move |command| commands.send(command),
-        session.guard,
-    );
+    app::run(session);
     ExitCode::SUCCESS
 }
