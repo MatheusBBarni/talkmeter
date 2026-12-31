@@ -34,3 +34,11 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 [[test]]
 name = "overlay_render"
 harness = false
+
+# Full debug information took most of the target directory. Lines are enough for
+# a backtrace.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

@@ -36,7 +36,7 @@ fn main() {
 
     std::thread::spawn(move || {
         if only_the_failure {
-            println!("Click the buttons. \"Dismiss\" ends the demo.");
+            println!("Click the buttons. \"Erase audio\" ends the demo.");
             show(&overlays, FAILED, Duration::ZERO);
             while let Ok(command) = clicked.recv() {
                 println!("clicked: {command:?}");
@@ -110,6 +110,7 @@ fn every_state(overlays: &UnboundedSender<Overlay>) {
         FailureKind::RateLimited,
         FailureKind::Offline,
         FailureKind::TimedOut,
+        FailureKind::NotDelivered,
         FailureKind::Other,
     ] {
         show(overlays, Overlay::Failed { kind }, STAY);

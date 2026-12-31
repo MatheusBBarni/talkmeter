@@ -133,7 +133,7 @@ impl Render for OverlayView {
                     .child(title_row(&content, &theme))
                     .children(content.details.iter().map(|line| detail(line, &theme))),
             )
-            .when(content.can_try_again, |root| {
+            .when_some(content.erase, |root, erase| {
                 root.child(
                     div()
                         .flex_none()
@@ -147,13 +147,7 @@ impl Render for OverlayView {
                             &theme,
                             cx,
                         ))
-                        .child(self.button(
-                            "dismiss",
-                            strings::DISMISS,
-                            Command::Dismiss,
-                            &theme,
-                            cx,
-                        )),
+                        .child(self.button("erase", erase, Command::Dismiss, &theme, cx)),
                 )
             })
             .into_any_element()
@@ -303,7 +297,7 @@ mod tests {
         let mut shown = open(FAILED, cx);
         shown.click("try-again");
         shown.click("try-again");
-        shown.click("dismiss");
+        shown.click("erase");
         assert_eq!(*shown.sent.borrow(), [Command::TryAgain]);
 
         shown.show(FAILED);
@@ -316,9 +310,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn dismiss_asks_the_core_to_drop_the_audio(cx: &mut TestAppContext) {
+    fn erase_asks_the_core_to_drop_the_phrase(cx: &mut TestAppContext) {
         let mut shown = open(FAILED, cx);
-        shown.click("dismiss");
+        shown.click("erase");
         assert_eq!(*shown.sent.borrow(), [Command::Dismiss]);
     }
 
@@ -339,7 +333,7 @@ mod tests {
             shown.show(overlay.clone());
             assert!(shown.cx.debug_bounds("title").is_some(), "{overlay:?}");
             assert!(shown.cx.debug_bounds("try-again").is_none(), "{overlay:?}");
-            assert!(shown.cx.debug_bounds("dismiss").is_none(), "{overlay:?}");
+            assert!(shown.cx.debug_bounds("erase").is_none(), "{overlay:?}");
         }
     }
 
@@ -359,7 +353,7 @@ mod tests {
         let shown = open(FAILED, cx);
         let window = shown.cx.debug_bounds("overlay").unwrap();
         assert_eq!(window.size, SIZE);
-        for id in ["title", "try-again", "dismiss"] {
+        for id in ["title", "try-again", "erase"] {
             let bounds = shown.cx.debug_bounds(id).unwrap();
             assert!(bounds.is_contained_within(&window), "{id}: {bounds:?}");
         }

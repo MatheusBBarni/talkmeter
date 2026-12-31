@@ -1,5 +1,6 @@
 #!/bin/bash
-# Builds Talkmeter and packs it as target/Talkmeter.app.
+# Builds Talkmeter and packs it as target/Talkmeter.app, or in CARGO_TARGET_DIR
+# when it is set.
 #
 #   scripts/bundle.sh             debug build
 #   scripts/bundle.sh --release   release build
@@ -33,12 +34,13 @@ fi
 
 cargo "${cargo_args[@]}"
 
-app=target/Talkmeter.app
+target="${CARGO_TARGET_DIR:-target}"
+app="$target/Talkmeter.app"
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "target/$profile/talkmeter" "$app/Contents/MacOS/talkmeter"
+cp "$target/$profile/talkmeter" "$app/Contents/MacOS/talkmeter"
 cp resources/Talkmeter.icns "$app/Contents/Resources/Talkmeter.icns"
 cp resources/Info.plist "$app/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
@@ -52,7 +54,7 @@ if [[ -n "$identity" ]]; then
   fi
   signature="your certificate"
 else
-  codesign --force --sign - "$app" 2>/dev/null
+  codesign --force --sign - "$app"
   signature="an ad hoc signature"
 fi
 

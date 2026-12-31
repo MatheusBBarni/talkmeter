@@ -92,7 +92,7 @@ fn check_that_text_fits(
             FontWeight::NORMAL,
         )
     }));
-    let mut widths = cx
+    let (widths, buttons) = cx
         .update_window(window, |_, window, _| {
             let measure = |text: &str, size: Pixels, weight| {
                 let mut font = font(".SystemUIFont");
@@ -110,24 +110,21 @@ fn check_that_text_fits(
                     .shape_line(SharedString::from(text.to_owned()), size, &[run], None)
                     .width()
             };
-            let mut widths: Vec<_> = lines
+            let widths: Vec<_> = lines
                 .iter()
                 .map(|(text, size, weight)| (text.clone(), measure(text, *size, *weight)))
                 .collect();
-            let button = measure(
-                strings::TRY_AGAIN,
-                overlay_view::DETAIL_FONT_SIZE,
-                FontWeight::MEDIUM,
-            );
-            widths.push(("button".into(), button));
-            widths
+            let button = |label| measure(label, overlay_view::DETAIL_FONT_SIZE, FontWeight::MEDIUM);
+            let buttons = content
+                .erase
+                .map(|erase| button(strings::TRY_AGAIN).max(button(erase)));
+            (widths, buttons)
         })
         .expect("the window is open");
-    let (_, button) = widths.pop().expect("the button was measured");
 
     let mut room = overlay_view::SIZE.width - overlay_view::SIDE_PADDING * 2.;
-    if content.can_try_again {
-        room -= button + overlay_view::BUTTON_PADDING * 2. + overlay_view::GAP;
+    if let Some(widest) = buttons {
+        room -= widest + overlay_view::BUTTON_PADDING * 2. + overlay_view::GAP;
     }
     room -= overlay_view::TITLE_INDENT;
     for (index, (text, width)) in widths.into_iter().enumerate() {
@@ -225,6 +222,7 @@ fn states() -> Vec<(&'static str, Overlay)> {
         ("failed-rate-limited", failed(FailureKind::RateLimited)),
         ("failed-offline", failed(FailureKind::Offline)),
         ("failed-timed-out", failed(FailureKind::TimedOut)),
+        ("failed-not-delivered", failed(FailureKind::NotDelivered)),
         ("failed-other", failed(FailureKind::Other)),
     ]
 }

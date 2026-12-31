@@ -3,7 +3,10 @@
 //! There is no GPUI here, so every state can be checked without a window.
 
 use super::strings;
-use crate::core::{cost::Cost, overlay::Overlay};
+use crate::core::{
+    cost::Cost,
+    overlay::{FailureKind, Overlay},
+};
 
 /// The meaning of the colored dot beside the title.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,7 +33,9 @@ pub struct Content {
     /// One or two short lines under the title.
     pub details: Vec<String>,
     pub meter: Option<Meter>,
-    pub can_try_again: bool,
+    /// After a failure, the label of the button that gives up on the phrase. It
+    /// comes with "Try again".
+    pub erase: Option<&'static str>,
 }
 
 impl Content {
@@ -41,7 +46,7 @@ impl Content {
             title,
             details,
             meter: None,
-            can_try_again: false,
+            erase: None,
         };
         Some(match *overlay {
             Overlay::Hidden => return None,
@@ -85,14 +90,19 @@ impl Content {
             Overlay::NothingRecognized { cost } => {
                 plain(Tone::Notice, strings::NOTHING_RECOGNIZED, costs(cost, None))
             }
-            Overlay::Failed { kind } => Self {
-                can_try_again: true,
-                ..plain(
-                    Tone::Problem,
-                    strings::failure(kind),
-                    vec![strings::AUDIO_KEPT.into()],
-                )
-            },
+            Overlay::Failed { kind } => {
+                let (kept, erase) = match kind {
+                    FailureKind::NotDelivered => (
+                        vec![strings::TEXT_KEPT.into(), strings::NOT_SENT_AGAIN.into()],
+                        strings::ERASE_TEXT,
+                    ),
+                    _ => (vec![strings::AUDIO_KEPT.into()], strings::ERASE_AUDIO),
+                };
+                Self {
+                    erase: Some(erase),
+                    ..plain(Tone::Problem, strings::failure(kind), kept)
+                }
+            }
         })
     }
 
@@ -119,7 +129,7 @@ mod tests {
 
     use super::*;
     use crate::core::cost::Cost;
-    use crate::core::overlay::{FailureKind, FieldStatus, ListenMode};
+    use crate::core::overlay::{FieldStatus, ListenMode};
 
     fn listening(mode: ListenMode, level: f32, field: FieldStatus) -> Overlay {
         Overlay::Listening {
@@ -155,7 +165,7 @@ mod tests {
             shown.details,
             ["Will paste in the active field", "Release to finish"]
         );
-        assert!(!shown.can_try_again);
+        assert_eq!(shown.erase, None);
 
         let hands_free = content(listening(ListenMode::HandsFree, 0.5, FieldStatus::Active));
         assert_eq!(hands_free.details[1], "Tap to finish, Esc to cancel");
@@ -240,7 +250,7 @@ mod tests {
         assert_eq!(shown.tone, Tone::Notice);
         assert_eq!(shown.title, "Nothing recognized");
         assert_eq!(shown.details, ["~1 credit, from audio length"]);
-        assert!(!shown.can_try_again);
+        assert_eq!(shown.erase, None);
     }
 
     #[test]
@@ -251,7 +261,24 @@ mod tests {
         assert_eq!(shown.tone, Tone::Problem);
         assert_eq!(shown.title, "No internet connection");
         assert_eq!(shown.details, ["Your audio is still in memory"]);
-        assert!(shown.can_try_again);
+        assert_eq!(shown.erase, Some("Erase audio"));
+    }
+
+    #[test]
+    fn a_text_that_was_not_delivered_does_not_blame_the_transcription() {
+        let shown = content(Overlay::Failed {
+            kind: FailureKind::NotDelivered,
+        });
+        assert_eq!(shown.tone, Tone::Problem);
+        assert_eq!(shown.title, "Could not copy the text");
+        assert_eq!(
+            shown.details,
+            [
+                "Your text is still in memory",
+                "Trying again has no extra cost"
+            ]
+        );
+        assert_eq!(shown.erase, Some("Erase text"));
     }
 
     #[test]

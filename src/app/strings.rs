@@ -20,8 +20,12 @@ pub const PASTED: &str = "Pasted";
 pub const COPIED: &str = "Text copied. Paste with Cmd+V";
 pub const NOTHING_RECOGNIZED: &str = "Nothing recognized";
 pub const AUDIO_KEPT: &str = "Your audio is still in memory";
+pub const TEXT_KEPT: &str = "Your text is still in memory";
+pub const NOT_SENT_AGAIN: &str = "Trying again has no extra cost";
 pub const TRY_AGAIN: &str = "Try again";
-pub const DISMISS: &str = "Dismiss";
+/// These say what is lost, because there is no way back.
+pub const ERASE_AUDIO: &str = "Erase audio";
+pub const ERASE_TEXT: &str = "Erase text";
 
 /// Only an exact cost is bare. An unknown one never becomes a number.
 pub fn cost(cost: Cost) -> String {
@@ -115,6 +119,7 @@ pub fn failure(kind: FailureKind) -> &'static str {
         FailureKind::RateLimited => "Too many requests",
         FailureKind::Offline => "No internet connection",
         FailureKind::TimedOut => "No response in 30 seconds",
+        FailureKind::NotDelivered => "Could not copy the text",
         FailureKind::Other => "Transcription failed",
     }
 }
@@ -215,6 +220,10 @@ mod tests {
         assert_eq!(failure(FailureKind::RateLimited), "Too many requests");
         assert_eq!(failure(FailureKind::Offline), "No internet connection");
         assert_eq!(failure(FailureKind::TimedOut), "No response in 30 seconds");
+        assert_eq!(
+            failure(FailureKind::NotDelivered),
+            "Could not copy the text"
+        );
         assert_eq!(failure(FailureKind::Other), "Transcription failed");
     }
 }

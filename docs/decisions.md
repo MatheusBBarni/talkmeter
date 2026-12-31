@@ -103,9 +103,10 @@ Status: tested in code, not yet on screen.
 - GPUI 0.3.0 has no option to stop a click from giving the keyboard to a pop-up. We replace the answer of `canBecomeKeyWindow` and `canBecomeMainWindow` in its `GPUIPanel` class, only for panels that do not activate the app.
 - The change is on the class and not on one window, because AppKit can swap the class of an instance to observe it. See `build_window_class` in the [GPUI window source](https://docs.rs/crate/gpui_platform_macos/0.3.0/source/src/window.rs).
 - The window is created hidden. If it could still take the keyboard, it stays hidden and the app logs an error.
-- As a result, "Try again" and "Dismiss" only work with the mouse.
+- As a result, "Try again" and "Erase audio" only work with the mouse.
 - The app has no Dock icon from the start, with `with_windowing(WindowingRequest::Headless)`. See `set_initial_windowing` in the [GPUI platform source](https://docs.rs/crate/gpui_platform_macos/0.3.0/source/src/platform.rs).
-- "Dismiss" is not in the original plan. Without it, a failed phrase would stay on screen forever, because its audio is kept until the user decides.
+- A failed phrase has a second button, "Erase audio", which is not in the original plan. Without it, the failure would stay on screen until a retry works or a new recording starts, because the audio is kept until the user decides.
+- The label says what is lost, because there is no way back. When the clipboard refused the text, the audio is already gone, so the button says "Erase text".
 - We found no way in GPUI 0.3.0 to make VoiceOver announce a change of state by itself. The labels are there.
 
 ## 2026-12-31: finding the `V` key

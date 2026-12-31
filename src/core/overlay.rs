@@ -27,7 +27,7 @@ pub enum ListenMode {
     HandsFree,
 }
 
-/// Why a transcription did not produce text.
+/// Why there is no text in place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
     InvalidApiKey,
@@ -35,6 +35,9 @@ pub enum FailureKind {
     RateLimited,
     Offline,
     TimedOut,
+    /// The text is ready and paid for, but the clipboard did not take it. "Try
+    /// again" only delivers it, and the audio is already gone.
+    NotDelivered,
     Other,
 }
 
@@ -68,7 +71,8 @@ pub enum Overlay {
     NothingRecognized {
         cost: Cost,
     },
-    /// The audio is still in memory and "Try again" is on offer.
+    /// Unless [`FailureKind`] says otherwise, the audio is still in memory and
+    /// "Try again" is on offer.
     Failed {
         kind: FailureKind,
     },

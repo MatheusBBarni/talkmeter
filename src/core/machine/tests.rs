@@ -573,7 +573,7 @@ fn a_failed_key_leaves_the_text_in_the_clipboard() {
 }
 
 const NOT_DELIVERED: Overlay = Overlay::Failed {
-    kind: FailureKind::Other,
+    kind: FailureKind::NotDelivered,
 };
 
 /// A phrase was transcribed, and then the clipboard did not take it.

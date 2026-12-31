@@ -506,7 +506,7 @@ impl Machine {
         let cost = phrase.cost;
         if delivery == Delivery::ClipboardFailed {
             self.phase = Phase::Failed(Failure {
-                kind: FailureKind::Other,
+                kind: FailureKind::NotDelivered,
                 kept: Kept::Phrase(phrase.clone()),
             });
             return;
