@@ -27,6 +27,15 @@ pub enum ListenMode {
     HandsFree,
 }
 
+/// The keys that start a dictation, on either side of the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shortcut {
+    pub control: bool,
+    pub option: bool,
+    pub shift: bool,
+    pub command: bool,
+}
+
 /// Why there is no text in place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
@@ -47,6 +56,17 @@ pub enum FailureKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Overlay {
     Hidden,
+    /// The shortcut works from now on. It goes away by itself.
+    Ready {
+        shortcut: Shortcut,
+    },
+    /// The shortcut cannot work without the Accessibility permission. It stays
+    /// until the permission arrives, because nothing else on screen would say
+    /// that the app is open.
+    NeedsAccessibility,
+    /// The shortcut does not work for another reason, which is in the log. It
+    /// stays for as long as that lasts.
+    ShortcutFailed,
     Listening {
         mode: ListenMode,
         elapsed: Duration,

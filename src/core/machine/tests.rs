@@ -797,8 +797,8 @@ fn an_answer_nobody_waits_for_is_ignored() {
 
 // The API key: missing, rejected and replaced.
 
-const MISSING: Effect = Effect::ReportKeyProblem(KeyProblem::Missing);
-const REJECTED: Effect = Effect::ReportKeyProblem(KeyProblem::Rejected);
+const MISSING: Effect = Effect::OpenSettings(Some(KeyProblem::Missing));
+const REJECTED: Effect = Effect::OpenSettings(Some(KeyProblem::Rejected));
 
 fn rig_without_a_key() -> Rig {
     let mut rig = Rig::new();
@@ -922,4 +922,394 @@ fn removing_the_key_does_not_cost_the_audio_of_a_failure() {
     rig.send(Event::ApiKey { saved: true })
         .send(Event::TryAgain);
     assert_eq!(rig.count(&Effect::Transcribe), 2);
+}
+
+// Whether the shortcut works at all.
+
+const SHORTCUT: Shortcut = Shortcut {
+    control: false,
+    option: true,
+    shift: false,
+    command: true,
+};
+const READY: Overlay = Overlay::Ready { shortcut: SHORTCUT };
+const NO_PERMISSION: Event = Event::Shortcut(ShortcutStatus::NoPermission);
+const NOT_WORKING: Event = Event::Shortcut(ShortcutStatus::Failed);
+const ACTIVE: Event = Event::Shortcut(ShortcutStatus::Active(SHORTCUT));
+
+/// Both reasons for the shortcut not to work, with what each one shows.
+const PROBLEMS: [(Event, Overlay); 2] = [
+    (NO_PERMISSION, Overlay::NeedsAccessibility),
+    (NOT_WORKING, Overlay::ShortcutFailed),
+];
+
+#[test]
+fn an_active_shortcut_is_announced_for_ten_seconds() {
+    let mut rig = Rig::new();
+    rig.send(ACTIVE);
+    assert_eq!(rig.screen(), READY);
+    rig.wait(9_999);
+    assert_eq!(rig.screen(), READY);
+    rig.wait(1);
+    assert_eq!(rig.screen(), Overlay::Hidden);
+    assert_eq!(rig.machine.next_deadline(), None);
+}
+
+#[test]
+fn the_announcement_gives_way_to_a_recording_and_does_not_come_back() {
+    let mut rig = Rig::new();
+    rig.send(ACTIVE).wait(100).down();
+    assert_eq!(rig.listening().0, ListenMode::Hold);
+    rig.wait(HELD_MS).up();
+    rig.sent_once();
+    rig.saw(Effect::Show(READY));
+}
+
+#[test]
+fn a_lone_tap_over_the_announcement_leaves_a_clean_screen() {
+    let mut rig = Rig::new();
+    rig.send(ACTIVE).tap().wait(301);
+    rig.discarded();
+}
+
+#[test]
+fn the_announcement_can_be_closed() {
+    let mut rig = Rig::new();
+    rig.send(ACTIVE).send(Event::Dismiss);
+    assert_eq!(rig.screen(), Overlay::Hidden);
+}
+
+#[test]
+fn a_shortcut_that_does_not_work_stays_on_screen_until_it_does() {
+    for (problem, notice) in PROBLEMS {
+        let mut rig = Rig::new();
+        rig.send(problem).wait(60_000).send(Event::Dismiss);
+        assert_eq!(rig.screen(), notice);
+        // The app may sleep while it waits.
+        assert_eq!(rig.machine.next_deadline(), None);
+        rig.send(ACTIVE);
+        assert_eq!(rig.screen(), READY);
+        rig.wait(10_000);
+        assert_eq!(rig.screen(), Overlay::Hidden);
+    }
+}
+
+#[test]
+fn losing_the_shortcut_takes_the_announcement_away() {
+    for (problem, notice) in PROBLEMS {
+        let mut rig = Rig::new();
+        rig.send(ACTIVE).wait(100).send(problem);
+        assert_eq!(rig.screen(), notice);
+    }
+}
+
+#[test]
+fn losing_the_shortcut_drops_the_recording_because_its_end_would_never_arrive() {
+    for (problem, notice) in PROBLEMS {
+        for hands_free in [false, true] {
+            let mut rig = Rig::new();
+            if hands_free {
+                rig.double_tap();
+            } else {
+                rig.down();
+            }
+            rig.wait(HELD_MS).send(problem.clone());
+            rig.saw(Effect::DiscardCapture);
+            rig.never(Effect::Transcribe);
+            assert!(!rig.escape_is_blocked());
+            assert_eq!(rig.screen(), notice);
+        }
+    }
+}
+
+#[test]
+fn losing_the_shortcut_does_not_disturb_a_text_on_its_way() {
+    for (problem, notice) in PROBLEMS {
+        let mut rig = Rig::new();
+        rig.hold_and_release().send(problem);
+        assert_eq!(rig.screen(), TRANSCRIBING);
+        rig.transcribed("hello")
+            .field(FieldStatus::Active)
+            .delivered(Delivery::Done);
+        assert_eq!(rig.screen(), PASTED);
+        rig.wait(3_000);
+        assert_eq!(rig.screen(), notice);
+    }
+}
+
+#[test]
+fn a_failure_with_something_to_save_comes_before_the_shortcut() {
+    const FAILED: Overlay = Overlay::Failed {
+        kind: FailureKind::Offline,
+    };
+    for (problem, notice) in PROBLEMS {
+        let mut rig = Rig::new();
+        rig.hold_and_release().fail(FailureKind::Offline);
+        rig.send(problem.clone());
+        assert_eq!(rig.screen(), FAILED);
+        rig.send(ACTIVE);
+        assert_eq!(rig.screen(), FAILED);
+        rig.never(Effect::Show(READY));
+
+        rig.send(problem).send(Event::Dismiss);
+        assert_eq!(rig.screen(), notice);
+    }
+}
+
+#[test]
+fn losing_the_shortcut_during_a_new_recording_keeps_the_failure_before_it() {
+    let mut rig = Rig::new();
+    rig.hold_and_release().fail(FailureKind::Offline);
+    rig.down().wait(HELD_MS).send(NO_PERMISSION);
+    assert_eq!(
+        rig.screen(),
+        Overlay::Failed {
+            kind: FailureKind::Offline
+        }
+    );
+    rig.never(Effect::DropClip);
+}
+
+#[test]
+fn losing_the_shortcut_without_a_key_forgets_the_gesture() {
+    let mut rig = rig_without_a_key();
+    rig.down().wait(HELD_MS).send(NO_PERMISSION);
+    assert_eq!(rig.screen(), Overlay::NeedsAccessibility);
+    rig.never(Effect::OpenSettings(Some(KeyProblem::Missing)));
+}
+
+#[test]
+fn the_button_opens_the_accessibility_settings_and_the_notice_stays() {
+    let mut rig = Rig::new();
+    rig.send(NO_PERMISSION)
+        .send(Event::OpenAccessibilitySettings);
+    rig.saw(Effect::OpenSystemSettings(Permission::Accessibility));
+    assert_eq!(rig.screen(), Overlay::NeedsAccessibility);
+}
+
+#[test]
+fn a_late_click_opens_no_settings() {
+    for status in [None, Some(ACTIVE), Some(NOT_WORKING)] {
+        let mut rig = Rig::new();
+        rig.send(NO_PERMISSION);
+        match status {
+            Some(status) => rig.send(status),
+            None => rig.send(ACTIVE).wait(10_000),
+        };
+        rig.send(Event::OpenAccessibilitySettings);
+        rig.never(Effect::OpenSystemSettings(Permission::Accessibility));
+    }
+}
+
+#[test]
+fn the_settings_open_from_the_announcement_with_or_without_a_key() {
+    for mut rig in [Rig::new(), rig_without_a_key()] {
+        rig.send(ACTIVE).send(Event::OpenSettings);
+        rig.saw(Effect::OpenSettings(None));
+        assert_eq!(rig.screen(), Overlay::Hidden);
+        // The second half of a double click.
+        rig.send(Event::OpenSettings);
+        rig.saw(Effect::OpenSettings(None));
+    }
+}
+
+#[test]
+fn opening_the_app_again_announces_the_shortcut_again() {
+    let mut rig = Rig::new();
+    rig.send(ACTIVE).wait(60_000);
+    assert_eq!(rig.screen(), Overlay::Hidden);
+    rig.send(Event::ShowStatus);
+    assert_eq!(rig.screen(), READY);
+    // Once more, just before it goes away.
+    rig.wait(9_999).send(Event::ShowStatus).wait(9_999);
+    assert_eq!(rig.screen(), READY);
+    rig.wait(1);
+    assert_eq!(rig.screen(), Overlay::Hidden);
+}
+
+#[test]
+fn opening_the_app_again_before_the_shortcut_starts_announces_nothing_yet() {
+    let mut rig = Rig::new();
+    rig.send(Event::ShowStatus);
+    assert_eq!(rig.screen(), Overlay::Hidden);
+    rig.send(ACTIVE);
+    assert_eq!(rig.screen(), READY);
+}
+
+#[test]
+fn opening_the_app_again_keeps_the_notice_of_a_shortcut_that_does_not_work() {
+    for (problem, notice) in PROBLEMS {
+        let mut rig = Rig::new();
+        rig.send(ACTIVE).send(problem).send(Event::ShowStatus);
+        assert_eq!(rig.screen(), notice);
+        rig.wait(60_000);
+        assert_eq!(rig.screen(), notice);
+    }
+}
+
+#[test]
+fn opening_the_app_again_disturbs_no_dictation_and_erases_nothing() {
+    type Step = fn(&mut Rig);
+    let moments: [(&str, Step); 8] = [
+        ("holding", |rig| {
+            rig.down().wait(HELD_MS);
+        }),
+        ("between two taps", |rig| {
+            rig.tap();
+        }),
+        ("hands-free", |rig| {
+            rig.double_tap().wait(HELD_MS);
+        }),
+        ("transcribing", |rig| {
+            rig.hold_and_release();
+        }),
+        ("delivering", |rig| {
+            rig.hold_and_release()
+                .transcribed("hello")
+                .field(FieldStatus::Active);
+        }),
+        ("result", |rig| {
+            rig.hold_and_release()
+                .transcribed("hello")
+                .field(FieldStatus::Active)
+                .delivered(Delivery::Done);
+        }),
+        ("failure with audio", |rig| {
+            rig.hold_and_release().fail(FailureKind::Offline);
+        }),
+        ("failure with text", |rig| {
+            rig.hold_and_release()
+                .transcribed("hello")
+                .field(FieldStatus::Active)
+                .delivered(Delivery::ClipboardFailed);
+        }),
+    ];
+    for (moment, reach) in moments {
+        let mut rig = Rig::new();
+        rig.send(ACTIVE).wait(10_000);
+        reach(&mut rig);
+        let screen = rig.screen();
+        let effects = rig.log.len();
+        let deadline = rig.machine.next_deadline();
+        rig.send(Event::ShowStatus).send(Event::OpenSettings);
+        assert_eq!(rig.log.len(), effects, "{moment}: {:#?}", rig.log);
+        assert_eq!(rig.screen(), screen, "{moment}");
+        assert_eq!(rig.machine.next_deadline(), deadline, "{moment}");
+    }
+}
+
+#[test]
+fn trying_again_still_works_after_opening_the_app_again() {
+    let mut rig = Rig::new();
+    rig.send(ACTIVE).wait(10_000).hold_and_release();
+    rig.fail(FailureKind::Offline)
+        .send(Event::ShowStatus)
+        .send(Event::TryAgain);
+    assert_eq!(rig.count(&Effect::Transcribe), 2);
+    rig.never(Effect::DropClip);
+}
+
+#[test]
+fn the_announcement_waits_while_the_pointer_is_over_it() {
+    let mut rig = Rig::new();
+    rig.send(ACTIVE).wait(9_000).send(Event::PointerOver(true));
+    assert_eq!(rig.machine.next_deadline(), None);
+    rig.wait(60_000);
+    assert_eq!(rig.screen(), READY);
+    // The time starts over when it leaves.
+    rig.send(Event::PointerOver(false)).wait(9_999);
+    assert_eq!(rig.screen(), READY);
+    rig.wait(1);
+    assert_eq!(rig.screen(), Overlay::Hidden);
+}
+
+#[test]
+fn a_pointer_that_was_never_over_the_announcement_does_not_extend_it() {
+    let mut rig = Rig::new();
+    rig.send(ACTIVE).wait(9_000).send(Event::PointerOver(false));
+    rig.wait(1_000);
+    assert_eq!(rig.screen(), Overlay::Hidden);
+}
+
+#[test]
+fn a_pointer_already_over_the_notice_holds_the_announcement() {
+    for (problem, _) in PROBLEMS {
+        let mut rig = Rig::new();
+        rig.send(problem).send(Event::PointerOver(true));
+        rig.send(ACTIVE).wait(60_000);
+        assert_eq!(rig.screen(), READY);
+        rig.send(Event::PointerOver(false)).wait(10_000);
+        assert_eq!(rig.screen(), Overlay::Hidden);
+    }
+}
+
+#[test]
+fn a_pointer_is_forgotten_once_the_window_closes() {
+    let mut rig = Rig::new();
+    rig.send(ACTIVE).send(Event::PointerOver(true));
+    rig.send(Event::Dismiss);
+    // The window may still say it while it closes.
+    rig.send(Event::PointerOver(true));
+    rig.send(Event::ShowStatus).wait(10_000);
+    assert_eq!(rig.screen(), Overlay::Hidden);
+}
+
+#[test]
+fn the_pointer_does_not_hold_back_a_recording_or_a_result() {
+    let mut rig = Rig::new();
+    rig.send(ACTIVE).send(Event::PointerOver(true)).down();
+    assert_eq!(rig.listening().0, ListenMode::Hold);
+    rig.wait(HELD_MS).up();
+    rig.transcribed("hello")
+        .field(FieldStatus::Active)
+        .delivered(Delivery::Done);
+    assert_eq!(rig.screen(), PASTED);
+    rig.wait(3_000);
+    assert_eq!(rig.screen(), Overlay::Hidden);
+}
+
+#[test]
+fn losing_the_shortcut_erases_nothing_that_was_already_recorded() {
+    type Step = fn(&mut Rig);
+    let moments: [(&str, Step); 5] = [
+        ("transcribing", |rig| {
+            rig.hold_and_release();
+        }),
+        ("looking for the field", |rig| {
+            rig.hold_and_release().transcribed("hello");
+        }),
+        ("delivering", |rig| {
+            rig.hold_and_release()
+                .transcribed("hello")
+                .field(FieldStatus::Active);
+        }),
+        ("failure with audio", |rig| {
+            rig.hold_and_release().fail(FailureKind::Offline);
+        }),
+        ("failure with text", |rig| {
+            rig.hold_and_release()
+                .transcribed("hello")
+                .field(FieldStatus::Active)
+                .delivered(Delivery::ClipboardFailed);
+        }),
+    ];
+    for (problem, _) in PROBLEMS {
+        for (moment, reach) in moments {
+            let mut rig = Rig::new();
+            reach(&mut rig);
+            let screen = rig.screen();
+            let effects = rig.log.len();
+            rig.send(problem.clone());
+            assert_eq!(rig.log.len(), effects, "{moment}: {:#?}", rig.log);
+            assert_eq!(rig.screen(), screen, "{moment}");
+        }
+    }
+}
+
+#[test]
+fn a_kept_text_can_still_be_delivered_without_the_shortcut() {
+    let mut rig = rig_with_a_text_that_was_not_delivered();
+    rig.send(NO_PERMISSION).send(Event::TryAgain);
+    rig.field(FieldStatus::Inactive);
+    assert_eq!(rig.count(&copy("hello")), 1, "{:#?}", rig.log);
 }

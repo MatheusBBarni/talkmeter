@@ -8,12 +8,19 @@ use std::time::Duration;
 use crate::{
     core::{
         cost::Cost,
-        overlay::{FailureKind, FieldStatus, ListenMode},
+        overlay::{FailureKind, FieldStatus, ListenMode, Shortcut},
     },
     providers::KeyCheck,
-    session::StartError,
 };
 
+pub const READY: &str = "Talkmeter is ready";
+pub const OR_TAP_TWICE: &str = "Or tap it twice, then speak";
+pub const ACCESSIBILITY_OFF: &str = "Accessibility is off";
+pub const ACCESSIBILITY_USE: &str = "Shortcut and paste need it";
+pub const TURN_ACCESSIBILITY_ON: &str = "Turn it on for Talkmeter";
+pub const OPEN_SETTINGS: &str = "Open settings";
+pub const SHORTCUT_FAILED: &str = "The shortcut is not working";
+pub const SHORTCUT_RETRYING: &str = "Talkmeter keeps trying to turn it on";
 pub const LISTENING: &str = "Listening";
 pub const TRANSCRIBING: &str = "Transcribing";
 pub const SHORTCUT_IGNORED: &str = "Shortcut ignored until this is done";
@@ -215,6 +222,24 @@ pub fn elapsed(time: Duration) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
+/// "Hold Command + Option". Three keys or more get short names, to fit in a line.
+pub fn hold(shortcut: Shortcut) -> String {
+    let keys: Vec<_> = [
+        (shortcut.command, "Command", "Cmd"),
+        (shortcut.control, "Control", "Ctrl"),
+        (shortcut.option, "Option", "Opt"),
+        (shortcut.shift, "Shift", "Shift"),
+    ]
+    .into_iter()
+    .filter(|(held, ..)| *held)
+    .collect();
+    let names: Vec<_> = keys
+        .iter()
+        .map(|(_, name, short)| if keys.len() > 2 { *short } else { *name })
+        .collect();
+    format!("Hold {}", names.join(" + "))
+}
+
 pub fn field(field: FieldStatus) -> &'static str {
     match field {
         FieldStatus::Active => "Will paste in the active field",
@@ -240,17 +265,6 @@ pub fn failure(kind: FailureKind) -> &'static str {
         FailureKind::TimedOut => "No response in 30 seconds",
         FailureKind::NotDelivered => "Could not copy the text",
         FailureKind::Other => "Transcription failed",
-    }
-}
-
-/// Printed in the terminal, because there is no window yet.
-pub fn start_error(error: &StartError) -> String {
-    match error {
-        StartError::AccessibilityNotGranted => "Talkmeter needs the Accessibility permission. \
-            Turn it on in System Settings > Privacy & Security > Accessibility, \
-            for the app you started Talkmeter from, and run it again."
-            .into(),
-        StartError::Listener(reason) => format!("The shortcut could not start: {reason}"),
     }
 }
 
@@ -323,6 +337,41 @@ mod tests {
         assert_eq!(today(Cost::Exact(34.0)), "Today: 34 credits");
         assert_eq!(today(Cost::Approximate(34.0)), "Today: ~34 credits");
         assert_eq!(today(Cost::Estimated(34.0)), "Today: ~34 credits");
+    }
+
+    #[test]
+    fn a_shortcut_is_named_by_its_keys() {
+        let none = Shortcut {
+            control: false,
+            option: false,
+            shift: false,
+            command: false,
+        };
+        assert_eq!(
+            hold(Shortcut {
+                command: true,
+                option: true,
+                ..none
+            }),
+            "Hold Command + Option"
+        );
+        assert_eq!(
+            hold(Shortcut {
+                control: true,
+                shift: true,
+                ..none
+            }),
+            "Hold Control + Shift"
+        );
+        assert_eq!(
+            hold(Shortcut {
+                control: true,
+                option: true,
+                shift: true,
+                command: true,
+            }),
+            "Hold Cmd + Ctrl + Opt + Shift"
+        );
     }
 
     #[test]

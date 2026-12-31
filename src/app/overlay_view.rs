@@ -8,8 +8,7 @@ use gpui::{
 };
 
 use super::{
-    content::{Content, Meter, Tone},
-    strings,
+    content::{Button, Content, Meter, Tone},
     theme::Theme,
 };
 use crate::{core::overlay::Overlay, session::Command};
@@ -61,22 +60,24 @@ impl OverlayView {
     }
 
     fn send(&mut self, command: Command, cx: &mut Context<Self>) {
-        // One failure takes one answer: a double click must not pay twice.
-        if !self.waiting {
-            self.waiting = true;
-            (self.on_command)(command);
-            cx.notify();
+        if self.waiting {
+            return;
         }
+        self.waiting = match command {
+            // One failure takes one answer: a double click must not pay twice.
+            Command::TryAgain | Command::Dismiss => true,
+            // Nothing is lost by asking twice, and the message may stay.
+            Command::OpenSettings
+            | Command::OpenAccessibilitySettings
+            | Command::ShowStatus
+            | Command::PointerOver(_) => false,
+        };
+        (self.on_command)(command);
+        cx.notify();
     }
 
-    fn button(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        command: Command,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    fn button(&self, button: Button, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let Button { id, label, command } = button;
         div()
             .id(id)
             .debug_selector(|| id.into())
@@ -122,6 +123,10 @@ impl Render for OverlayView {
             .items_center()
             .gap(GAP)
             .px(SIDE_PADDING)
+            // The core keeps a message with a button while the pointer is here.
+            .on_hover(cx.listener(|view, over, _, _| {
+                (view.on_command)(Command::PointerOver(*over));
+            }))
             .text_color(theme.text)
             .child(
                 div()
@@ -133,21 +138,14 @@ impl Render for OverlayView {
                     .child(title_row(&content, &theme))
                     .children(content.details.iter().map(|line| detail(line, &theme))),
             )
-            .when_some(content.erase, |root, erase| {
+            .when(!content.buttons.is_empty(), |root| {
                 root.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(self.button(
-                            "try-again",
-                            strings::TRY_AGAIN,
-                            Command::TryAgain,
-                            &theme,
-                            cx,
-                        ))
-                        .child(self.button("erase", erase, Command::Dismiss, &theme, cx)),
+                    div().flex_none().flex().flex_col().gap(px(6.)).children(
+                        content
+                            .buttons
+                            .iter()
+                            .map(|button| self.button(*button, &theme, cx)),
+                    ),
                 )
             })
             .into_any_element()
@@ -242,14 +240,22 @@ fn detail(line: &str, theme: &Theme) -> Div {
 mod tests {
     use std::cell::RefCell;
 
-    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, Point, TestAppContext, VisualTestContext, point};
 
     use super::*;
     use crate::core::{
         cost::Cost,
-        overlay::{FailureKind, FieldStatus, ListenMode},
+        overlay::{FailureKind, FieldStatus, ListenMode, Shortcut},
     };
 
+    const READY: Overlay = Overlay::Ready {
+        shortcut: Shortcut {
+            control: false,
+            option: true,
+            shift: false,
+            command: true,
+        },
+    };
     const FAILED: Overlay = Overlay::Failed {
         kind: FailureKind::Offline,
     };
@@ -257,6 +263,8 @@ mod tests {
     struct Shown<'a> {
         view: gpui::Entity<OverlayView>,
         sent: Rc<RefCell<Vec<Command>>>,
+        /// Whether the pointer is over the window, each time it changes.
+        pointer: Rc<RefCell<Vec<bool>>>,
         cx: &'a mut VisualTestContext,
     }
 
@@ -264,6 +272,12 @@ mod tests {
         fn click(&mut self, id: &'static str) {
             let button = self.cx.debug_bounds(id).expect("the button is there");
             self.cx.simulate_click(button.center(), Modifiers::none());
+        }
+
+        fn point_at(&mut self, position: Point<Pixels>) {
+            self.cx
+                .simulate_mouse_move(position, None, Modifiers::none());
+            self.cx.run_until_parked();
         }
 
         fn show(&mut self, overlay: Overlay) {
@@ -274,13 +288,22 @@ mod tests {
 
     fn open(overlay: Overlay, cx: &mut TestAppContext) -> Shown<'_> {
         let sent = Rc::new(RefCell::new(Vec::new()));
+        let pointer = Rc::new(RefCell::new(Vec::new()));
         let on_command: OnCommand = {
-            let sent = sent.clone();
-            Rc::new(move |command| sent.borrow_mut().push(command))
+            let (sent, pointer) = (sent.clone(), pointer.clone());
+            Rc::new(move |command| match command {
+                Command::PointerOver(over) => pointer.borrow_mut().push(over),
+                command => sent.borrow_mut().push(command),
+            })
         };
         let (view, cx) = cx.add_window_view(|_, _| OverlayView::new(overlay, on_command));
         cx.simulate_resize(SIZE);
-        Shown { view, sent, cx }
+        Shown {
+            view,
+            sent,
+            pointer,
+            cx,
+        }
     }
 
     fn listening(level: f32) -> Overlay {
@@ -317,7 +340,49 @@ mod tests {
     }
 
     #[gpui::test]
-    fn only_a_failure_has_buttons(cx: &mut TestAppContext) {
+    fn the_way_to_the_permission_can_be_used_again(cx: &mut TestAppContext) {
+        let mut shown = open(Overlay::NeedsAccessibility, cx);
+        shown.click("open-accessibility");
+        shown.click("open-accessibility");
+        assert_eq!(
+            *shown.sent.borrow(),
+            [Command::OpenAccessibilitySettings; 2],
+            "the user may close System Settings and come back"
+        );
+    }
+
+    #[gpui::test]
+    fn ready_opens_the_settings(cx: &mut TestAppContext) {
+        let mut shown = open(READY, cx);
+        shown.click("open-settings");
+        assert_eq!(*shown.sent.borrow(), [Command::OpenSettings]);
+    }
+
+    #[gpui::test]
+    fn the_core_knows_when_the_pointer_comes_and_goes(cx: &mut TestAppContext) {
+        let mut shown = open(Overlay::NeedsAccessibility, cx);
+        let window = shown.cx.debug_bounds("overlay").unwrap();
+        let outside = window.bottom_right() + point(px(50.), px(50.));
+        shown.point_at(outside);
+        shown.pointer.borrow_mut().clear();
+
+        shown.point_at(window.center());
+        assert_eq!(*shown.pointer.borrow(), [true]);
+        shown.show(READY);
+        let button = shown.cx.debug_bounds("open-settings").unwrap();
+        shown.point_at(button.center());
+        assert_eq!(
+            *shown.pointer.borrow(),
+            [true],
+            "the next message and its button are the same window"
+        );
+        shown.point_at(outside);
+        assert_eq!(*shown.pointer.borrow(), [true, false]);
+        assert_eq!(*shown.sent.borrow(), [], "pointing asks for nothing");
+    }
+
+    #[gpui::test]
+    fn only_a_failure_offers_to_try_again_or_erase(cx: &mut TestAppContext) {
         let mut shown = open(FAILED, cx);
         assert!(shown.cx.debug_bounds("try-again").is_some());
         let cost = Cost::Exact(1.);
@@ -329,6 +394,9 @@ mod tests {
             Overlay::Pasted { cost, today: None },
             Overlay::Copied { cost, today: None },
             Overlay::NothingRecognized { cost },
+            READY,
+            Overlay::NeedsAccessibility,
+            Overlay::ShortcutFailed,
         ] {
             shown.show(overlay.clone());
             assert!(shown.cx.debug_bounds("title").is_some(), "{overlay:?}");
@@ -350,12 +418,22 @@ mod tests {
 
     #[gpui::test]
     fn everything_stays_inside_the_window(cx: &mut TestAppContext) {
-        let shown = open(FAILED, cx);
-        let window = shown.cx.debug_bounds("overlay").unwrap();
-        assert_eq!(window.size, SIZE);
-        for id in ["title", "try-again", "erase"] {
-            let bounds = shown.cx.debug_bounds(id).unwrap();
-            assert!(bounds.is_contained_within(&window), "{id}: {bounds:?}");
+        let mut shown = open(FAILED, cx);
+        for (overlay, ids) in [
+            (FAILED, &["title", "try-again", "erase"][..]),
+            (READY, &["title", "open-settings"][..]),
+            (
+                Overlay::NeedsAccessibility,
+                &["title", "open-accessibility"][..],
+            ),
+        ] {
+            shown.show(overlay);
+            let window = shown.cx.debug_bounds("overlay").unwrap();
+            assert_eq!(window.size, SIZE);
+            for id in ids {
+                let bounds = shown.cx.debug_bounds(id).unwrap();
+                assert!(bounds.is_contained_within(&window), "{id}: {bounds:?}");
+            }
         }
     }
 }

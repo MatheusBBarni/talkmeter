@@ -5,8 +5,9 @@ use futures::executor::block_on;
 
 use super::*;
 use crate::core::audio::AudioClip;
-use crate::core::machine::KeyInput;
-use crate::core::overlay::FailureKind;
+use crate::core::machine::{KeyInput, ShortcutStatus};
+use crate::core::overlay::{FailureKind, Shortcut};
+use crate::logs;
 use crate::paste::KeyError;
 use crate::paste::testing::{Board, FakeKey};
 use crate::providers::elevenlabs::fake_server::{Reply, Server};
@@ -294,7 +295,7 @@ fn without_a_key_nothing_is_sent_until_one_is_saved() {
     let mut rig = Rig::new(Setup::default());
     rig.watch_keys();
     rig.hold();
-    assert_eq!(soon(&mut rig.session.key_problems), KeyProblem::Missing);
+    assert_eq!(soon(&mut rig.session.settings), Some(KeyProblem::Missing));
     assert_eq!(rig.sent.load(Ordering::SeqCst), 0);
 
     let key = ApiKey::new("fake-key-not-real-1234").unwrap();
@@ -311,7 +312,7 @@ fn without_a_key_nothing_is_sent_until_one_is_saved() {
         (8_000, KeyInput::ShortcutDown),
         (9_000, KeyInput::ShortcutUp),
     ]);
-    assert_eq!(soon(&mut rig.session.key_problems), KeyProblem::Missing);
+    assert_eq!(soon(&mut rig.session.settings), Some(KeyProblem::Missing));
     assert_eq!(rig.sent.load(Ordering::SeqCst), 1);
 }
 
@@ -373,4 +374,88 @@ fn an_empty_answer_shows_its_cost_and_touches_neither_the_field_nor_the_clipboar
             assert!(key.seen().is_empty(), "{text:?} {field:?}");
         }
     }
+}
+
+const SHORTCUT: Shortcut = Shortcut {
+    control: false,
+    option: true,
+    shift: false,
+    command: true,
+};
+
+impl Rig {
+    fn shortcut(&self, status: ShortcutStatus) {
+        self.session.commands.0.event(Event::Shortcut(status));
+    }
+}
+
+#[test]
+fn the_button_opens_the_system_settings_while_the_permission_is_missing() {
+    let mut rig = Rig::new(Setup::default());
+    rig.shortcut(ShortcutStatus::NoPermission);
+    rig.until(|o| *o == Overlay::NeedsAccessibility);
+    rig.session
+        .commands
+        .send(Command::OpenAccessibilitySettings);
+    rig.session.commands.send(Command::Dismiss);
+    rig.shortcut(ShortcutStatus::Active(SHORTCUT));
+    // The notice was never closed, or there would be a `Hidden` in between.
+    assert_eq!(
+        soon(&mut rig.session.overlays),
+        Overlay::Ready { shortcut: SHORTCUT }
+    );
+    assert_eq!(*rig.opened.lock().unwrap(), [Permission::Accessibility]);
+}
+
+#[test]
+fn opening_the_app_again_shows_the_status_and_its_button_opens_the_settings() {
+    const READY: Overlay = Overlay::Ready { shortcut: SHORTCUT };
+    let mut rig = Rig::new(Setup::default());
+    rig.shortcut(ShortcutStatus::Active(SHORTCUT));
+    rig.until(|o| *o == READY);
+    rig.session.commands.send(Command::Dismiss);
+    rig.until(|o| *o == Overlay::Hidden);
+
+    rig.session.commands.send(Command::ShowStatus);
+    rig.until(|o| *o == READY);
+    rig.session.commands.send(Command::OpenSettings);
+    assert_eq!(soon(&mut rig.session.settings), None);
+    rig.until(|o| *o == Overlay::Hidden);
+}
+
+#[test]
+fn the_log_says_how_each_delivery_ended_and_never_the_text() {
+    logs::capture();
+    let refused = Some(KeyError::PermissionDenied);
+    let broken = Some(KeyError::Failed);
+    for (field, key, line) in [
+        (FieldStatus::Active, None, "delivery: pasted"),
+        (FieldStatus::Uncertain, None, "delivery: pasted"),
+        (FieldStatus::Inactive, None, "delivery: copied"),
+        (
+            FieldStatus::Active,
+            refused,
+            "delivery: only copied, the paste was not allowed",
+        ),
+        (
+            FieldStatus::Active,
+            broken,
+            "delivery: only copied, the paste failed",
+        ),
+    ] {
+        let mut rig = Rig::new(Setup {
+            field,
+            key,
+            ..Setup::default()
+        });
+        rig.hold();
+        rig.until(|o| *o == PASTED || *o == COPIED);
+        rig.end();
+        assert!(logs::captured().contains(line), "missing: {line}");
+    }
+    assert_eq!(
+        outcome(true, Delivery::ClipboardFailed),
+        "delivery: failed, the clipboard refused the text"
+    );
+    assert!(!logs::captured().contains("dictated"));
 }

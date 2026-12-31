@@ -132,13 +132,13 @@ mod tests {
     use std::{cell::RefCell, rc::Rc, time::Duration};
 
     use futures::channel::mpsc::{UnboundedSender, unbounded};
-    use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
+    use gpui::{AnyWindowHandle, Modifiers, TestAppContext, VisualTestContext, size};
 
     use super::*;
     use crate::{
         core::{
             cost::Cost,
-            overlay::{FailureKind, FieldStatus, ListenMode},
+            overlay::{FailureKind, FieldStatus, ListenMode, Shortcut},
         },
         session::Command,
     };
@@ -162,13 +162,24 @@ mod tests {
         let sent = Rc::new(RefCell::new(Vec::new()));
         let on_command: OnCommand = {
             let sent = sent.clone();
-            Rc::new(move |command| sent.borrow_mut().push(command))
+            Rc::new(move |command| {
+                // The click of a test also moves the pointer.
+                if !matches!(command, Command::PointerOver(_)) {
+                    sent.borrow_mut().push(command);
+                }
+            })
         };
         cx.update(|cx| {
             cx.spawn(async move |cx| OverlayWindow::new(on_command).follow(receiver, cx).await)
                 .detach();
         });
         (overlays, sent)
+    }
+
+    fn has(window: AnyWindowHandle, id: &'static str, cx: &mut TestAppContext) -> bool {
+        VisualTestContext::from_window(window, cx)
+            .debug_bounds(id)
+            .is_some()
     }
 
     #[gpui::test]
@@ -189,6 +200,32 @@ mod tests {
         overlays.unbounded_send(Overlay::Hidden).unwrap();
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 0);
+    }
+
+    #[gpui::test]
+    fn granting_the_permission_changes_the_message_and_not_the_focus(cx: &mut TestAppContext) {
+        let (overlays, _) = follow(cx);
+        overlays
+            .unbounded_send(Overlay::NeedsAccessibility)
+            .unwrap();
+        cx.run_until_parked();
+        let window = cx.windows();
+        assert!(has(window[0], "open-accessibility", cx));
+
+        let shortcut = Shortcut {
+            control: false,
+            option: true,
+            shift: false,
+            command: true,
+        };
+        overlays
+            .unbounded_send(Overlay::Ready { shortcut })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows(), window, "it is the same window");
+        assert!(has(window[0], "open-settings", cx));
+        assert!(!has(window[0], "open-accessibility", cx));
+        assert_eq!(cx.update(|cx| cx.active_window()), None);
     }
 
     #[gpui::test]

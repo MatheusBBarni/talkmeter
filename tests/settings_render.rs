@@ -34,6 +34,8 @@ const FAKE: &str = "fake-key-not-real-1234";
 struct State {
     name: &'static str,
     saved: bool,
+    /// The keychain refuses to save.
+    refuses: bool,
     reason: Reason,
     /// What the test of the key answers, or `None` to never answer.
     answer: Option<KeyCheck>,
@@ -125,6 +127,7 @@ impl Render for Measured {
 fn form(state: &State, theme: Theme, window: &mut Window, cx: &mut App) -> Entity<ApiKeyForm> {
     let store = Arc::new(FakeStore {
         key: Mutex::new(state.saved.then(|| ApiKey::new(FAKE).expect("it is valid"))),
+        refuses: state.refuses,
         answer: state.answer,
     });
     cx.new(|cx| ApiKeyForm::new(store, state.reason, window, cx).with_theme(theme, cx))
@@ -157,6 +160,7 @@ fn states() -> Vec<State> {
     let state = |name, saved, reason, keys| State {
         name,
         saved,
+        refuses: false,
         reason,
         answer: None,
         keys,
@@ -164,6 +168,7 @@ fn states() -> Vec<State> {
     let tested = |name, answer| State {
         name,
         saved: true,
+        refuses: false,
         reason: Reason::Settings,
         answer: Some(answer),
         // The focus starts on "Test key".
@@ -178,6 +183,25 @@ fn states() -> Vec<State> {
         state("empty", false, Reason::Settings, &[]),
         state("missing", false, Reason::KeyMissing, &[]),
         state("typed", false, Reason::Settings, &["cmd-v"]),
+        State {
+            answer: Some(KeyCheck::Invalid),
+            // From the field to "Save" and then "Test key".
+            ..state(
+                "typed-rejected",
+                false,
+                Reason::Settings,
+                &["cmd-v", "tab", "tab", "enter"],
+            )
+        },
+        State {
+            refuses: true,
+            ..state(
+                "typed-keychain-refused",
+                false,
+                Reason::Settings,
+                &["cmd-v", "enter"],
+            )
+        },
         state("saved", true, Reason::Settings, &[]),
         state("just-saved", false, Reason::Settings, &["cmd-v", "enter"]),
         state("rejected", true, Reason::KeyRejected, &[]),
@@ -198,6 +222,7 @@ fn states() -> Vec<State> {
 
 struct FakeStore {
     key: Mutex<Option<ApiKey>>,
+    refuses: bool,
     answer: Option<KeyCheck>,
 }
 
@@ -208,6 +233,9 @@ impl KeyStore for FakeStore {
     }
 
     fn save(&self, key: ApiKey) -> Result<SavedKey, KeyStoreError> {
+        if self.refuses {
+            return Err(KeyStoreError);
+        }
         let last4 = key.last4();
         *self.key.lock().unwrap() = Some(key);
         Ok(SavedKey { last4 })

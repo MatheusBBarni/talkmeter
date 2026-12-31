@@ -3,17 +3,20 @@
 //! `handy-keys` streams every key. [`Translator`] reduces that stream to
 //! [`KeyInput`], and nothing past it knows which key was pressed.
 
+mod macos;
+mod watch;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use handy_keys::{BlockingHotkeys, Hotkey, Key, KeyEvent, KeyboardListener, Modifiers};
+use handy_keys::{BlockingHotkeys, Hotkey, Key, KeyEvent, Modifiers};
 
-use crate::core::machine::KeyInput;
+use self::macos::MacOs;
+use self::watch::Watch;
+use crate::core::machine::{Event, KeyInput};
 
-/// How often the listening thread checks whether it should end.
-const STOP_CHECK: Duration = Duration::from_secs(1);
 /// How long a key we posted may take to come back through the listener.
 const OWN_KEY_LIFETIME: Duration = Duration::from_secs(1);
 /// One press and one release.
@@ -146,45 +149,33 @@ pub struct Listening {
 impl Drop for Listening {
     fn drop(&mut self) {
         self.escape.set(false);
-        // The thread notices within `STOP_CHECK`. Waiting for it here would
+        // The thread notices within a step of the watch. Waiting for it here would
         // hold up the end of the app for nothing.
         self.stop.store(true, Ordering::Relaxed);
     }
 }
 
-/// Starts to listen on a thread of its own and sends each input to `sink`,
-/// with the time it arrived.
+/// Starts to listen on a thread of its own and returns at once.
+///
+/// Each key goes to `sink` with the time it arrived, and so does every change in
+/// whether the shortcut works. Without the Accessibility permission it asks for
+/// it once and waits.
 pub fn listen(
     shortcut: Modifiers,
     own_keys: OwnKeys,
     escape: EscapeBlock,
-    mut sink: impl FnMut(Instant, KeyInput) + Send + 'static,
-) -> handy_keys::Result<Listening> {
-    let listener = KeyboardListener::new_with_blocking(Arc::clone(&escape.0))?;
+    mut sink: impl FnMut(Instant, Event) + Send + 'static,
+) -> Listening {
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
+    let blocked = escape.clone();
     thread::spawn(move || {
-        let mut translator = Translator::new(shortcut);
+        let mut watch = Watch::new(MacOs::new(blocked), shortcut, own_keys);
         while !stopped.load(Ordering::Relaxed) {
-            match listener.recv_timeout(STOP_CHECK) {
-                Ok(event) => {
-                    let now = Instant::now();
-                    if own_keys.claim(&event, now) {
-                        continue;
-                    }
-                    if let Some(input) = translator.translate(&event) {
-                        sink(now, input);
-                    }
-                }
-                Err(handy_keys::Error::Timeout) => {}
-                Err(error) => {
-                    log::error!("the global shortcut stopped: {error}");
-                    break;
-                }
-            }
+            watch.step(&mut sink);
         }
     });
-    Ok(Listening { stop, escape })
+    Listening { stop, escape }
 }
 
 fn lone_escape() -> Hotkey {

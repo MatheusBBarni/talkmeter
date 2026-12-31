@@ -161,5 +161,29 @@ Status: tested with a local fake server and a fake keychain. The real Keychain a
 - A missing permission can arrive in two ways, and both count. The [errors page](https://elevenlabs.io/docs/eleven-api/resources/errors) lists 403 with the code `insufficient_permissions`. A [response posted in a forum](https://bbs.pyvideotrans.com/show/2624), dated January 2026, shows 401 with `missing_permissions` in `detail.status` and no code. That second one is only a report from a user, not tried with the real service. Reading that 401 as an invalid key would send the user to replace a key that works.
 - Requests go through [`reqwest`](https://docs.rs/reqwest/0.13.6/reqwest/struct.ClientBuilder.html) with retries and redirects turned off. A retry could be charged twice, and a redirect would take the `xi-api-key` header to another address.
 - Our errors never repeat what the server, the HTTP client or the keychain said, because any of them could contain the key. A test collects the logs of the whole process and looks for it. That test speaks plain HTTP to the fake server, so the logs of a real TLS connection were only read in the code of the libraries, not tested.
-- While the app still pastes a fixed sentence, it does not ask for a key. That turns on together with the microphone. Until then nothing in the app opens the settings window.
+- While the app still pastes a fixed sentence, it does not ask for a key, and a missing key does not open the settings window. Both turn on together with the microphone. Until then only the "Open settings" button of the "Talkmeter is ready" notice opens that window.
 - Still to be checked: whether macOS asks for access to the saved key again after each build.
+
+## 2026-12-31: one copy of the app at a time
+
+Status: tested in code, not yet on screen.
+
+- Two copies would both hear the shortcut, so one phrase could be pasted and charged twice.
+- When the same bundle is opened again, macOS should tell the running app instead of starting another one. GPUI passes that on through [`on_reopen`](https://docs.rs/gpui/0.3.0/gpui/struct.Application.html#method.on_reopen), but only while no window of ours is visible. See `should_handle_reopen` in the [GPUI platform source](https://docs.rs/crate/gpui_platform_macos/0.3.0/source/src/platform.rs).
+- That does not cover a second bundle, `open -n` or the binary started from a terminal. For those, the first copy takes a lock, and the next one leaves before it listens to the shortcut.
+- The app keeps two files in `~/Library/Application Support/Talkmeter`, and neither has any data. `running.lock` is the file we lock. `running.sock` is a socket where the second copy tells the first one to show its window.
+- The lock is [`File::try_lock`](https://doc.rust-lang.org/std/fs/struct.File.html#method.try_lock) from the standard library. The system releases it when the process ends, even after a crash, so both files can stay behind without harm.
+- If the folder or the lock fails, the app opens anyway and logs an error. We prefer the risk of a second copy to an app that does not open.
+- Still to be checked on screen: opening the app again from Finder while it has no Dock icon.
+
+## 2026-12-31: waiting for the Accessibility permission
+
+Status: tested with a simulated permission. Nobody has granted or taken away the real one with this code yet.
+
+- Without the permission the app stays open, asks macOS for it once and says in the floating window that it is waiting. The shortcut should start to work within about a second of the permission, with no restart.
+- If the permission is taken away while the app is open, the app stops listening to the keyboard and shows the notice again. It does not ask macOS a second time.
+- A recording in progress is discarded, because the release of the shortcut would never arrive. A transcription, a delivery, or the audio or text kept by a failure is not touched.
+- macOS posts `com.apple.tcc.access.changed` when permissions change. We found that name in [`handy-keys`](https://docs.rs/crate/handy-keys/0.3.6/source/src/platform/macos/listener.rs) and not in the documentation of Apple. We read it with `notify_check`, from `man 3 notify`, after each key or once a second.
+- After a change we create an empty event tap to learn whether the permission is there, because `AXIsProcessTrusted` can keep an old answer. We do not do this in a loop: `handy-keys` used to ask about its tap ten times a second, and that [crashed a whole Mac](https://github.com/cjpais/Handy/issues/1827). It was fixed in 0.3.3, and we use 0.3.6.
+- If the shortcut fails for another reason, the window says so, the reason goes to the log, and the app tries again every 30 seconds.
+- The log says when the shortcut starts, when the permission is missing and how each delivery ended. Presses of the shortcut are logged only at `debug`. Those lines have fixed text, so they cannot carry another key or what was dictated. The only variable part is the reason of a shortcut that failed to start, which comes from `handy-keys`.

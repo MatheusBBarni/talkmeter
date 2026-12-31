@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use super::cost::Cost;
-use super::overlay::{FailureKind, FieldStatus, ListenMode, Overlay};
+use super::overlay::{FailureKind, FieldStatus, ListenMode, Overlay, Shortcut};
 
 /// A press shorter than this is a tap. A longer one is a hold.
 pub const TAP_MAX: Duration = Duration::from_millis(300);
@@ -18,6 +18,9 @@ pub const DOUBLE_TAP_GAP: Duration = Duration::from_millis(300);
 pub const RECORDING_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// How long the result of a phrase stays on screen.
 pub const RESULT_VISIBLE: Duration = Duration::from_secs(3);
+/// How long the window says that the shortcut works. It has a button, so the time
+/// only runs while the pointer is somewhere else.
+pub const READY_VISIBLE: Duration = Duration::from_secs(10);
 /// Interval between two updates of the time and the level while listening.
 pub const LISTENING_REFRESH: Duration = Duration::from_millis(50);
 
@@ -62,6 +65,15 @@ pub enum Permission {
     Accessibility,
 }
 
+/// Whether the shortcut works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutStatus {
+    Active(Shortcut),
+    /// The Accessibility permission is missing, or was taken away.
+    NoPermission,
+    Failed,
+}
+
 /// Why a dictation cannot go on because of the API key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyProblem {
@@ -74,6 +86,8 @@ pub enum KeyProblem {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Key(KeyInput),
+    /// The shortcut started to work or stopped working.
+    Shortcut(ShortcutStatus),
     /// Microphone level, from 0.0 to 1.0.
     Level(f32),
     FieldChecked {
@@ -91,6 +105,14 @@ pub enum Event {
     TryAgain,
     /// The user closed the message on screen.
     Dismiss,
+    /// The user wants to grant the permission the shortcut waits for.
+    OpenAccessibilitySettings,
+    /// The user wants to see the settings of the app.
+    OpenSettings,
+    /// The user opened the app again and wants to know if it is working.
+    ShowStatus,
+    /// The pointer entered or left the floating window.
+    PointerOver(bool),
     /// An API key was saved or removed. The machine starts out trusting that
     /// there is one.
     ApiKey {
@@ -125,9 +147,10 @@ pub enum Effect {
     /// Keep a lone `Esc` from reaching the app in front, or stop doing so.
     BlockEscape(bool),
     OpenSystemSettings(Permission),
-    /// Take the user to the field of the API key. Sent once for each dictation
-    /// that stopped because of it.
-    ReportKeyProblem(KeyProblem),
+    /// Take the user to the settings of the app. A [`KeyProblem`] is what
+    /// stopped a dictation, and each one is sent once. `None` means that the
+    /// user only wants to see them.
+    OpenSettings(Option<KeyProblem>),
 }
 
 /// Where the fingers are during a recording.
@@ -228,6 +251,11 @@ enum Phase {
         overlay: Overlay,
         until: Instant,
     },
+    /// Saying that the shortcut works.
+    Ready {
+        shortcut: Shortcut,
+        since: Instant,
+    },
     Failed(Failure),
 }
 
@@ -243,6 +271,11 @@ pub struct Machine {
     phase: Phase,
     checks: u64,
     key_missing: bool,
+    /// `None` until the first answer. A problem is shown whenever there is
+    /// nothing else to show.
+    shortcut: Option<ShortcutStatus>,
+    /// Always `false` while there is no window.
+    pointer_over: bool,
     /// The last overlay sent and when. `None` stands for `Hidden`.
     shown: Option<(Overlay, Instant)>,
 }
@@ -279,6 +312,7 @@ impl Machine {
                 _ => None,
             },
             Phase::Result { until, .. } => Some(*until),
+            Phase::Ready { since, .. } => (!self.pointer_over).then_some(*since + READY_VISIBLE),
             Phase::Recording(recording) => {
                 let limit = recording.started + RECORDING_LIMIT;
                 let refresh = self.shown.as_ref().map(|(_, at)| *at + LISTENING_REFRESH);
@@ -309,6 +343,9 @@ impl Machine {
                 ..
             } if now > *released + DOUBLE_TAP_GAP => self.forget_gesture(),
             Phase::Result { until, .. } if now >= *until => self.phase = Phase::Idle,
+            Phase::Ready { since, .. } if !self.pointer_over && now >= *since + READY_VISIBLE => {
+                self.phase = Phase::Idle;
+            }
             _ => {}
         }
     }
@@ -316,6 +353,7 @@ impl Machine {
     fn apply(&mut self, now: Instant, event: Event, effects: &mut Vec<Effect>) {
         match event {
             Event::Key(key) => self.key(now, key, effects),
+            Event::Shortcut(status) => self.shortcut(now, status, effects),
             Event::Level(level) => {
                 if let Phase::Recording(recording) = &mut self.phase {
                     recording.level = level;
@@ -332,7 +370,7 @@ impl Machine {
             Event::TranscriptionFailed(kind) => {
                 if self.is_transcribing() {
                     if kind == FailureKind::InvalidApiKey {
-                        effects.push(Effect::ReportKeyProblem(KeyProblem::Rejected));
+                        effects.push(Effect::OpenSettings(Some(KeyProblem::Rejected)));
                     }
                     self.phase = Phase::Failed(Failure {
                         kind,
@@ -345,7 +383,7 @@ impl Machine {
                 if let Phase::Failed(failure) = &self.phase {
                     match failure.kept.clone() {
                         Kept::Audio if self.key_missing => {
-                            effects.push(Effect::ReportKeyProblem(KeyProblem::Missing));
+                            effects.push(Effect::OpenSettings(Some(KeyProblem::Missing)));
                         }
                         Kept::Audio => self.transcribe(effects),
                         Kept::Phrase(phrase) => self.deliver(phrase, effects),
@@ -359,9 +397,24 @@ impl Machine {
                     }
                     self.phase = Phase::Idle;
                 }
-                Phase::Result { .. } => self.phase = Phase::Idle,
+                Phase::Result { .. } | Phase::Ready { .. } => self.phase = Phase::Idle,
                 Phase::Idle | Phase::Recording(_) | Phase::NoKey { .. } | Phase::Busy { .. } => {}
             },
+            Event::OpenAccessibilitySettings => {
+                if matches!(self.phase, Phase::Idle)
+                    && self.shortcut == Some(ShortcutStatus::NoPermission)
+                {
+                    effects.push(Effect::OpenSystemSettings(Permission::Accessibility));
+                }
+            }
+            Event::OpenSettings => {
+                if matches!(self.phase, Phase::Ready { .. }) {
+                    effects.push(Effect::OpenSettings(None));
+                    self.phase = Phase::Idle;
+                }
+            }
+            Event::ShowStatus => self.show_status(now),
+            Event::PointerOver(over) => self.pointer_over(now, over),
             Event::ApiKey { saved } => {
                 self.key_missing = !saved;
                 if matches!(self.phase, Phase::NoKey { .. }) {
@@ -369,6 +422,44 @@ impl Machine {
                 }
             }
         }
+    }
+
+    fn shortcut(&mut self, now: Instant, status: ShortcutStatus, effects: &mut Vec<Effect>) {
+        self.shortcut = Some(status);
+        if let ShortcutStatus::Active(_) = status {
+            self.show_status(now);
+            return;
+        }
+        match &self.phase {
+            // The release that ends it would never arrive, and the microphone
+            // would stay on until the limit.
+            Phase::Recording(_) => self.discard(effects),
+            Phase::NoKey { .. } => self.forget_gesture(),
+            Phase::Ready { .. } => self.phase = Phase::Idle,
+            Phase::Idle | Phase::Busy { .. } | Phase::Result { .. } | Phase::Failed(_) => {}
+        }
+    }
+
+    /// Says that the shortcut works, unless there is something else to see. A
+    /// shortcut that does not work is on screen already.
+    fn show_status(&mut self, now: Instant) {
+        if let Some(ShortcutStatus::Active(shortcut)) = self.shortcut
+            && matches!(self.phase, Phase::Idle | Phase::Ready { .. })
+        {
+            self.phase = Phase::Ready {
+                shortcut,
+                since: now,
+            };
+        }
+    }
+
+    fn pointer_over(&mut self, now: Instant, over: bool) {
+        if let Phase::Ready { since, .. } = &mut self.phase
+            && self.pointer_over
+        {
+            *since = now;
+        }
+        self.pointer_over = over;
     }
 
     fn key(&mut self, now: Instant, key: KeyInput, effects: &mut Vec<Effect>) {
@@ -384,7 +475,7 @@ impl Machine {
                 *shortcut_ignored |= key == KeyInput::ShortcutDown;
                 return;
             }
-            Phase::Idle | Phase::Result { .. } | Phase::Failed(_) => {
+            Phase::Idle | Phase::Result { .. } | Phase::Ready { .. } | Phase::Failed(_) => {
                 if key == KeyInput::ShortcutDown {
                     self.start(now, effects);
                 }
@@ -460,7 +551,7 @@ impl Machine {
                 *gesture = Gesture::AfterTap { released: now };
             }
             (KeyInput::ShortcutUp, Gesture::FirstPress { .. } | Gesture::SecondPress { .. }) => {
-                effects.push(Effect::ReportKeyProblem(KeyProblem::Missing));
+                effects.push(Effect::OpenSettings(Some(KeyProblem::Missing)));
                 self.forget_gesture();
             }
             (KeyInput::ShortcutDown | KeyInput::ShortcutUp, _) => {}
@@ -627,9 +718,17 @@ impl Machine {
         };
     }
 
+    fn idle_overlay(&self) -> Overlay {
+        match self.shortcut {
+            None | Some(ShortcutStatus::Active(_)) => Overlay::Hidden,
+            Some(ShortcutStatus::NoPermission) => Overlay::NeedsAccessibility,
+            Some(ShortcutStatus::Failed) => Overlay::ShortcutFailed,
+        }
+    }
+
     fn overlay(&self, now: Instant) -> Overlay {
         match &self.phase {
-            Phase::Idle => Overlay::Hidden,
+            Phase::Idle => self.idle_overlay(),
             Phase::NoKey {
                 interrupted: Some(failure),
                 ..
@@ -647,6 +746,9 @@ impl Machine {
                 shortcut_ignored: *shortcut_ignored,
             },
             Phase::Result { overlay, .. } => overlay.clone(),
+            Phase::Ready { shortcut, .. } => Overlay::Ready {
+                shortcut: *shortcut,
+            },
             Phase::Failed(failure) => Overlay::Failed { kind: failure.kind },
         }
     }
@@ -655,6 +757,10 @@ impl Machine {
     /// worth one update every [`LISTENING_REFRESH`].
     fn refresh(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         let next = self.overlay(now);
+        if next == Overlay::Hidden {
+            // A window that is gone cannot say that the pointer left.
+            self.pointer_over = false;
+        }
         let changed = match (&self.shown, &next) {
             (None, next) => *next != Overlay::Hidden,
             (

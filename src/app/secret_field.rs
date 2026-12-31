@@ -145,6 +145,11 @@ impl SecretField {
         self.text.is_empty()
     }
 
+    /// Whether there is nothing but spaces.
+    pub fn is_blank(&self) -> bool {
+        self.text.trim().is_empty()
+    }
+
     /// Erases the secret from the field and from its memory.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.text = Zeroizing::new(String::with_capacity(CAPACITY));

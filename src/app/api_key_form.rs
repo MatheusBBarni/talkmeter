@@ -13,6 +13,7 @@ use gpui::{
 
 use super::{
     content::Tone,
+    control::Control,
     secret_field::{self, SecretField, SecretFieldColors, SecretFieldEvent},
     strings::{self, Notice},
     theme::Theme,
@@ -202,16 +203,15 @@ impl ApiKeyForm {
     }
 
     /// The key in the field, or `None` after telling what is wrong with it.
+    ///
+    /// Nothing typed is not a mistake, so there is nothing to tell.
     fn typed_key(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<ApiKey> {
-        let secret = self.field.read(cx).secret();
-        let key = ApiKey::new(secret.as_str());
+        if self.field.read(cx).is_blank() {
+            return None;
+        }
+        let key = ApiKey::new(self.field.read(cx).secret().as_str());
         if key.is_none() {
-            let notice = if secret.trim().is_empty() {
-                strings::key_missing()
-            } else {
-                strings::not_a_key()
-            };
-            self.notice = Some((Tone::Problem, notice));
+            self.notice = Some((Tone::Problem, strings::not_a_key()));
             self.field.focus_handle(cx).focus(window, cx);
             cx.notify();
         }
@@ -362,16 +362,20 @@ impl ApiKeyForm {
     fn buttons(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let row = div().flex().items_center().gap(px(8.));
         let busy = self.work.is_some() || self.stored == Stored::Loading;
-        let button = |id, label, look| button(id, label, look, busy, theme);
+        let nothing_typed = self.shows_field() && self.field.read(cx).is_blank();
+        let button = |id, label, look, disabled| button(id, label, look, disabled, theme);
         let test = || {
             let label = if self.is_doing(Work::Testing) {
                 strings::TESTING_KEY
             } else {
                 strings::TEST_KEY
             };
-            button("test-key", label, Look::Plain)
-                .track_focus(&self.test_button)
-                .on_click(cx.listener(|form, _: &ClickEvent, window, cx| form.test(window, cx)))
+            let disabled = busy || nothing_typed;
+            Control::new(
+                button("test-key", label, Look::Plain, disabled).track_focus(&self.test_button),
+                disabled,
+                cx.listener(|form, _: &ClickEvent, window, cx| form.test(window, cx)),
+            )
         };
         if self.confirming_removal {
             let label = if self.is_doing(Work::Removing) {
@@ -380,15 +384,17 @@ impl ApiKeyForm {
                 strings::REMOVE
             };
             return row
-                .child(
-                    button("keep-key", strings::KEEP_KEY, Look::Plain)
-                        .track_focus(&self.keep_button)
-                        .on_click(cx.listener(|form, _, window, cx| form.cancel(window, cx))),
-                )
-                .child(
-                    button("confirm-removal", label, Look::Danger)
-                        .on_click(cx.listener(|form, _, window, cx| form.remove(window, cx))),
-                );
+                .child(Control::new(
+                    button("keep-key", strings::KEEP_KEY, Look::Plain, busy)
+                        .track_focus(&self.keep_button),
+                    busy,
+                    cx.listener(|form, _, window, cx| form.cancel(window, cx)),
+                ))
+                .child(Control::new(
+                    button("confirm-removal", label, Look::Danger, busy),
+                    busy,
+                    cx.listener(|form, _, window, cx| form.remove(window, cx)),
+                ));
         }
         if self.shows_field() {
             let label = if self.is_doing(Work::Saving) {
@@ -396,28 +402,33 @@ impl ApiKeyForm {
             } else {
                 strings::SAVE
             };
+            let disabled = busy || nothing_typed;
             return row
-                .child(
-                    button("save-key", label, Look::Main)
-                        .on_click(cx.listener(|form, _, window, cx| form.save(window, cx))),
-                )
+                .child(Control::new(
+                    button("save-key", label, Look::Main, disabled),
+                    disabled,
+                    cx.listener(|form, _, window, cx| form.save(window, cx)),
+                ))
                 .child(test())
                 .when(matches!(self.stored, Stored::Key(_)), |row| {
-                    row.child(
-                        button("cancel", strings::CANCEL, Look::Plain)
-                            .on_click(cx.listener(|form, _, window, cx| form.cancel(window, cx))),
-                    )
+                    row.child(Control::new(
+                        button("cancel", strings::CANCEL, Look::Plain, busy),
+                        busy,
+                        cx.listener(|form, _, window, cx| form.cancel(window, cx)),
+                    ))
                 });
         }
         row.child(test())
-            .child(
-                button("replace-key", strings::REPLACE, Look::Plain)
-                    .on_click(cx.listener(|form, _, window, cx| form.replace(window, cx))),
-            )
-            .child(
-                button("remove-key", strings::REMOVE, Look::Plain)
-                    .on_click(cx.listener(|form, _, window, cx| form.ask_to_remove(window, cx))),
-            )
+            .child(Control::new(
+                button("replace-key", strings::REPLACE, Look::Plain, busy),
+                busy,
+                cx.listener(|form, _, window, cx| form.replace(window, cx)),
+            ))
+            .child(Control::new(
+                button("remove-key", strings::REMOVE, Look::Plain, busy),
+                busy,
+                cx.listener(|form, _, window, cx| form.ask_to_remove(window, cx)),
+            ))
     }
 }
 
@@ -458,9 +469,14 @@ fn button(
     id: &'static str,
     label: &'static str,
     look: Look,
-    busy: bool,
+    disabled: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
+    let look = match look {
+        // Its light text would fade into the color, and gray reads as "off".
+        Look::Main if disabled => Look::Plain,
+        look => look,
+    };
     let (background, hover, pressed) = match look {
         Look::Main => (theme.accent, theme.accent_hover, theme.accent_pressed),
         Look::Plain | Look::Danger => (theme.button, theme.button_hover, theme.button_pressed),
@@ -494,7 +510,7 @@ fn button(
             style.shadow(vec![shadow(ring, 4.), shadow(gap, 2.)])
         })
         .map(|button| {
-            if busy {
+            if disabled {
                 button.opacity(0.5)
             } else {
                 button
@@ -639,6 +655,7 @@ mod tests {
     use gpui::{
         ClipboardItem, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext, size,
     };
+    use serde_json::Value;
 
     use super::*;
     use crate::core::balance::Balance;
@@ -733,6 +750,30 @@ mod tests {
 
         fn has(&mut self, id: &'static str) -> bool {
             self.cx.debug_bounds(id).is_some()
+        }
+
+        /// Whether a screen reader can press the button with this name.
+        fn is_on(&mut self, name: &str) -> bool {
+            fn find<'a>(tree: &'a Value, name: &str) -> Option<&'a Value> {
+                match tree {
+                    Value::Object(_) if tree["role"] == "Button" && tree["label"] == name => {
+                        Some(tree)
+                    }
+                    Value::Object(node) => node.values().find_map(|child| find(child, name)),
+                    Value::Array(nodes) => nodes.iter().find_map(|child| find(child, name)),
+                    _ => None,
+                }
+            }
+            self.cx.run_until_parked();
+            let tree = self
+                .cx
+                .update(|window, _| window.debug_a11y_tree_json())
+                .expect("the accessibility tree is on");
+            let tree: Value = serde_json::from_str(&tree).unwrap();
+            let button = find(&tree, name).unwrap_or_else(|| panic!("no button called {name}"));
+            button["on_action"]
+                .as_array()
+                .is_some_and(|actions| actions.iter().any(|action| action == "Click"))
         }
 
         fn paste(&mut self, text: &str) {
@@ -841,8 +882,6 @@ mod tests {
     #[gpui::test]
     fn what_is_not_a_key_is_not_saved_nor_sent(cx: &mut TestAppContext) {
         let mut form = open(Arc::default(), Reason::Settings, cx);
-        form.click("save-key");
-        assert_eq!(form.notice(), Some(strings::key_missing()));
         form.paste("two words");
         form.click("test-key");
         assert_eq!(form.notice(), Some(strings::not_a_key()));
@@ -852,6 +891,86 @@ mod tests {
         assert_eq!(form.store.checks(), []);
         form.paste("x");
         assert_eq!(form.notice(), None, "typing again clears the complaint");
+    }
+
+    #[gpui::test]
+    fn with_nothing_typed_there_is_nothing_to_save_or_test(cx: &mut TestAppContext) {
+        let mut form = open(Arc::default(), Reason::Settings, cx);
+        for typed in ["", "   "] {
+            form.cx.simulate_input(typed);
+            form.click("save-key");
+            form.click("test-key");
+            let view = form.form.clone();
+            form.cx.update(|window, cx| {
+                let focus = view.read(cx).field.focus_handle(cx);
+                focus.focus(window, cx);
+            });
+            form.press("enter");
+            assert_eq!(form.notice(), None, "an empty field is not a mistake");
+            assert!(form.field_has_focus());
+            assert_eq!(form.store.key(), None);
+            assert_eq!(form.store.checks(), []);
+        }
+        form.cx.simulate_input("x");
+        form.click("test-key");
+        assert_eq!(form.store.checks().len(), 1, "one letter turns them on");
+    }
+
+    #[gpui::test]
+    fn a_button_is_off_while_it_has_nothing_to_do(cx: &mut TestAppContext) {
+        let mut form = open(Arc::default(), Reason::Settings, cx);
+        form.cx.simulate_accessibility_activation();
+        for typed in ["", "   "] {
+            form.cx.simulate_input(typed);
+            assert!(!form.is_on(strings::SAVE), "typed {typed:?}");
+            assert!(!form.is_on(strings::TEST_KEY), "typed {typed:?}");
+        }
+        form.cx.simulate_input("x");
+        assert!(form.is_on(strings::SAVE));
+        assert!(form.is_on(strings::TEST_KEY));
+
+        form.click("test-key");
+        assert!(!form.is_on(strings::SAVE), "one thing at a time");
+        assert!(!form.is_on(strings::TESTING_KEY), "one thing at a time");
+        form.answer(KeyCheck::Offline);
+        assert!(form.is_on(strings::SAVE));
+    }
+
+    #[gpui::test]
+    fn enter_on_an_empty_field_keeps_what_the_form_was_saying(cx: &mut TestAppContext) {
+        let mut form = open(Arc::default(), Reason::KeyMissing, cx);
+        form.press("enter");
+        assert_eq!(form.notice(), Some(strings::key_missing()));
+    }
+
+    #[gpui::test]
+    fn a_typed_key_stays_after_a_test_that_fails(cx: &mut TestAppContext) {
+        let mut form = open(Arc::default(), Reason::Settings, cx);
+        form.paste(FAKE);
+        for check in [KeyCheck::Invalid, KeyCheck::Offline] {
+            form.click("test-key");
+            form.answer(check);
+            assert_eq!(form.notice(), Some(strings::key_check(check)));
+            assert!(form.has("secret-field"));
+            assert_eq!(form.typed(), FAKE, "nobody pastes a key twice");
+            assert_eq!(form.store.key(), None, "a test saves nothing");
+        }
+        form.click("save-key");
+        assert_eq!(form.store.key(), ApiKey::new(FAKE));
+    }
+
+    #[gpui::test]
+    fn a_typed_key_stays_when_the_keychain_refuses_it(cx: &mut TestAppContext) {
+        let mut form = open(Arc::default(), Reason::Settings, cx);
+        form.paste(FAKE);
+        form.store.broken.store(true, Ordering::Relaxed);
+        form.click("save-key");
+        assert_eq!(form.notice(), Some(strings::keychain_failed()));
+        assert!(form.has("secret-field"));
+        assert_eq!(form.typed(), FAKE);
+        form.store.broken.store(false, Ordering::Relaxed);
+        form.click("save-key");
+        assert_eq!(form.store.key(), ApiKey::new(FAKE));
     }
 
     #[gpui::test]

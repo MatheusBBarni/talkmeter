@@ -3,9 +3,12 @@
 //! There is no GPUI here, so every state can be checked without a window.
 
 use super::strings;
-use crate::core::{
-    cost::Cost,
-    overlay::{FailureKind, Overlay},
+use crate::{
+    core::{
+        cost::Cost,
+        overlay::{FailureKind, Overlay},
+    },
+    session::Command,
 };
 
 /// The meaning of the colored dot beside the title.
@@ -26,6 +29,14 @@ pub struct Meter {
     pub elapsed: String,
 }
 
+/// Something the user can click, and what it asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Button {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub command: Command,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Content {
     pub tone: Tone,
@@ -33,9 +44,8 @@ pub struct Content {
     /// One or two short lines under the title.
     pub details: Vec<String>,
     pub meter: Option<Meter>,
-    /// After a failure, the label of the button that gives up on the phrase. It
-    /// comes with "Try again".
-    pub erase: Option<&'static str>,
+    /// From top to bottom, beside the text.
+    pub buttons: Vec<Button>,
 }
 
 impl Content {
@@ -46,10 +56,42 @@ impl Content {
             title,
             details,
             meter: None,
-            erase: None,
+            buttons: Vec::new(),
         };
         Some(match *overlay {
             Overlay::Hidden => return None,
+            Overlay::Ready { shortcut } => Self {
+                buttons: vec![Button {
+                    id: "open-settings",
+                    label: strings::OPEN_SETTINGS,
+                    command: Command::OpenSettings,
+                }],
+                ..plain(
+                    Tone::Done,
+                    strings::READY,
+                    vec![strings::hold(shortcut), strings::OR_TAP_TWICE.into()],
+                )
+            },
+            Overlay::NeedsAccessibility => Self {
+                buttons: vec![Button {
+                    id: "open-accessibility",
+                    label: strings::OPEN_SETTINGS,
+                    command: Command::OpenAccessibilitySettings,
+                }],
+                ..plain(
+                    Tone::Problem,
+                    strings::ACCESSIBILITY_OFF,
+                    vec![
+                        strings::ACCESSIBILITY_USE.into(),
+                        strings::TURN_ACCESSIBILITY_ON.into(),
+                    ],
+                )
+            },
+            Overlay::ShortcutFailed => plain(
+                Tone::Problem,
+                strings::SHORTCUT_FAILED,
+                vec![strings::SHORTCUT_RETRYING.into()],
+            ),
             Overlay::Listening {
                 mode,
                 elapsed,
@@ -99,7 +141,18 @@ impl Content {
                     _ => (vec![strings::AUDIO_KEPT.into()], strings::ERASE_AUDIO),
                 };
                 Self {
-                    erase: Some(erase),
+                    buttons: vec![
+                        Button {
+                            id: "try-again",
+                            label: strings::TRY_AGAIN,
+                            command: Command::TryAgain,
+                        },
+                        Button {
+                            id: "erase",
+                            label: erase,
+                            command: Command::Dismiss,
+                        },
+                    ],
                     ..plain(Tone::Problem, strings::failure(kind), kept)
                 }
             }
@@ -129,7 +182,7 @@ mod tests {
 
     use super::*;
     use crate::core::cost::Cost;
-    use crate::core::overlay::{FieldStatus, ListenMode};
+    use crate::core::overlay::{FieldStatus, ListenMode, Shortcut};
 
     fn listening(mode: ListenMode, level: f32, field: FieldStatus) -> Overlay {
         Overlay::Listening {
@@ -144,9 +197,70 @@ mod tests {
         Content::of(&overlay).expect("this state is visible")
     }
 
+    fn buttons(content: &Content) -> Vec<(&'static str, Command)> {
+        content
+            .buttons
+            .iter()
+            .map(|button| (button.label, button.command))
+            .collect()
+    }
+
     #[test]
     fn hidden_shows_nothing() {
         assert_eq!(Content::of(&Overlay::Hidden), None);
+    }
+
+    #[test]
+    fn ready_tells_the_shortcut_in_use() {
+        let command_option = Shortcut {
+            control: false,
+            option: true,
+            shift: false,
+            command: true,
+        };
+        let shown = content(Overlay::Ready {
+            shortcut: command_option,
+        });
+        assert_eq!(shown.tone, Tone::Done);
+        assert_eq!(shown.title, "Talkmeter is ready");
+        assert_eq!(
+            shown.details,
+            ["Hold Command + Option", "Or tap it twice, then speak"]
+        );
+        assert_eq!(buttons(&shown), [("Open settings", Command::OpenSettings)]);
+
+        let another = content(Overlay::Ready {
+            shortcut: Shortcut {
+                control: true,
+                command: false,
+                ..command_option
+            },
+        });
+        assert_eq!(another.details[0], "Hold Control + Option");
+    }
+
+    #[test]
+    fn a_missing_permission_only_offers_the_way_to_turn_it_on() {
+        let shown = content(Overlay::NeedsAccessibility);
+        assert_eq!(shown.tone, Tone::Problem);
+        assert_eq!(shown.title, "Accessibility is off");
+        assert_eq!(
+            shown.details,
+            ["Shortcut and paste need it", "Turn it on for Talkmeter"]
+        );
+        assert_eq!(
+            buttons(&shown),
+            [("Open settings", Command::OpenAccessibilitySettings)]
+        );
+    }
+
+    #[test]
+    fn a_shortcut_that_does_not_start_is_not_silent() {
+        let shown = content(Overlay::ShortcutFailed);
+        assert_eq!(shown.tone, Tone::Problem);
+        assert_eq!(shown.title, "The shortcut is not working");
+        assert_eq!(shown.details, ["Talkmeter keeps trying to turn it on"]);
+        assert_eq!(buttons(&shown), []);
     }
 
     #[test]
@@ -165,7 +279,7 @@ mod tests {
             shown.details,
             ["Will paste in the active field", "Release to finish"]
         );
-        assert_eq!(shown.erase, None);
+        assert_eq!(buttons(&shown), []);
 
         let hands_free = content(listening(ListenMode::HandsFree, 0.5, FieldStatus::Active));
         assert_eq!(hands_free.details[1], "Tap to finish, Esc to cancel");
@@ -250,7 +364,7 @@ mod tests {
         assert_eq!(shown.tone, Tone::Notice);
         assert_eq!(shown.title, "Nothing recognized");
         assert_eq!(shown.details, ["~1 credit, from audio length"]);
-        assert_eq!(shown.erase, None);
+        assert_eq!(buttons(&shown), []);
     }
 
     #[test]
@@ -261,7 +375,13 @@ mod tests {
         assert_eq!(shown.tone, Tone::Problem);
         assert_eq!(shown.title, "No internet connection");
         assert_eq!(shown.details, ["Your audio is still in memory"]);
-        assert_eq!(shown.erase, Some("Erase audio"));
+        assert_eq!(
+            buttons(&shown),
+            [
+                ("Try again", Command::TryAgain),
+                ("Erase audio", Command::Dismiss)
+            ]
+        );
     }
 
     #[test]
@@ -278,7 +398,13 @@ mod tests {
                 "Trying again has no extra cost"
             ]
         );
-        assert_eq!(shown.erase, Some("Erase text"));
+        assert_eq!(
+            buttons(&shown),
+            [
+                ("Try again", Command::TryAgain),
+                ("Erase text", Command::Dismiss)
+            ]
+        );
     }
 
     #[test]

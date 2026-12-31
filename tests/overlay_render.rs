@@ -17,12 +17,11 @@ use talkmeter::{
     app::{
         content::Content,
         overlay_view::{self, OverlayView},
-        strings,
         theme::Theme,
     },
     core::{
         cost::Cost,
-        overlay::{FailureKind, FieldStatus, ListenMode, Overlay},
+        overlay::{FailureKind, FieldStatus, ListenMode, Overlay, Shortcut},
     },
 };
 
@@ -92,7 +91,7 @@ fn check_that_text_fits(
             FontWeight::NORMAL,
         )
     }));
-    let (widths, buttons) = cx
+    let (widths, widest_button) = cx
         .update_window(window, |_, window, _| {
             let measure = |text: &str, size: Pixels, weight| {
                 let mut font = font(".SystemUIFont");
@@ -114,16 +113,23 @@ fn check_that_text_fits(
                 .iter()
                 .map(|(text, size, weight)| (text.clone(), measure(text, *size, *weight)))
                 .collect();
-            let button = |label| measure(label, overlay_view::DETAIL_FONT_SIZE, FontWeight::MEDIUM);
-            let buttons = content
-                .erase
-                .map(|erase| button(strings::TRY_AGAIN).max(button(erase)));
-            (widths, buttons)
+            let widest_button = content
+                .buttons
+                .iter()
+                .map(|button| {
+                    measure(
+                        button.label,
+                        overlay_view::DETAIL_FONT_SIZE,
+                        FontWeight::MEDIUM,
+                    )
+                })
+                .reduce(Pixels::max);
+            (widths, widest_button)
         })
         .expect("the window is open");
 
     let mut room = overlay_view::SIZE.width - overlay_view::SIDE_PADDING * 2.;
-    if let Some(widest) = buttons {
+    if let Some(widest) = widest_button {
         room -= widest + overlay_view::BUTTON_PADDING * 2. + overlay_view::GAP;
     }
     room -= overlay_view::TITLE_INDENT;
@@ -151,7 +157,19 @@ fn states() -> Vec<(&'static str, Overlay)> {
     };
     let failed = |kind| Overlay::Failed { kind };
     let huge = Some(Cost::Estimated(12_345_678.));
+    let ready = |control, shift| Overlay::Ready {
+        shortcut: Shortcut {
+            control,
+            option: true,
+            shift,
+            command: true,
+        },
+    };
     vec![
+        ("ready", ready(false, false)),
+        ("ready-longest-shortcut", ready(true, true)),
+        ("needs-accessibility", Overlay::NeedsAccessibility),
+        ("shortcut-failed", Overlay::ShortcutFailed),
         (
             "listening-hold",
             listening(ListenMode::Hold, 7, 0.6, FieldStatus::Active),

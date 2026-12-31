@@ -2,6 +2,8 @@
 
 pub mod api_key_form;
 pub mod content;
+pub mod control;
+pub mod only_copy;
 pub mod overlay_view;
 pub mod overlay_window;
 pub mod panel;
@@ -21,6 +23,7 @@ use crate::{
     session::{Command, KeyProblem, Session},
 };
 use api_key_form::Reason;
+use overlay_view::OnCommand;
 use overlay_window::OverlayWindow;
 use panel::KeyboardOwner;
 use settings_window::Settings;
@@ -29,7 +32,7 @@ use settings_window::Settings;
 pub fn run(session: Session) {
     let Session {
         overlays,
-        key_problems,
+        settings: asked,
         keys,
         commands,
         guard,
@@ -37,9 +40,10 @@ pub fn run(session: Session) {
     let on_command = move |command| commands.send(command);
     start(overlays, on_command, move |cx| {
         settings_window::bind_keys(cx);
-        let reasons = key_problems.map(|problem| match problem {
-            KeyProblem::Missing => Reason::KeyMissing,
-            KeyProblem::Rejected => Reason::KeyRejected,
+        let reasons = asked.map(|problem| match problem {
+            None => Reason::Settings,
+            Some(KeyProblem::Missing) => Reason::KeyMissing,
+            Some(KeyProblem::Rejected) => Reason::KeyRejected,
         });
         let settings = Settings::new(keys);
         cx.spawn(async move |cx| settings.follow(reasons, cx).await)
@@ -89,23 +93,30 @@ fn start(
     on_command: impl Fn(Command) + 'static,
     setup: impl FnOnce(&mut App) + 'static,
 ) {
-    gpui_platform::application()
+    let on_command: OnCommand = Rc::new(on_command);
+    let application = gpui_platform::application()
         // On macOS this is `ActivationPolicy::Accessory` from the very start:
         // no icon in the Dock, no menu bar, and windows still work.
         .with_windowing(WindowingRequest::Headless)
-        .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx| {
-            let main_thread = MainThreadMarker::new().expect("GPUI runs on the main thread");
-            if let Err(error) = panel::keep_popups_away_from_the_keyboard(main_thread) {
-                // `show_without_focus` checks each window again and keeps it hidden.
-                log::error!("the floating window will not appear: {error}");
-            }
-            setup(cx);
-            let window = OverlayWindow::new(Rc::new(on_command));
-            cx.spawn(async move |cx| {
-                window.follow(overlays, cx).await;
-                cx.update(|cx| cx.quit());
-            })
-            .detach();
-        });
+        .with_quit_mode(QuitMode::Explicit);
+    // Opening the app again is the only way to ask if it is running. GPUI 0.3.0
+    // stays silent while a window of ours is on screen, and that one answers.
+    application.on_reopen({
+        let on_command = on_command.clone();
+        move |_| on_command(Command::ShowStatus)
+    });
+    application.run(move |cx| {
+        let main_thread = MainThreadMarker::new().expect("GPUI runs on the main thread");
+        if let Err(error) = panel::keep_popups_away_from_the_keyboard(main_thread) {
+            // `show_without_focus` checks each window again and keeps it hidden.
+            log::error!("the floating window will not appear: {error}");
+        }
+        setup(cx);
+        let window = OverlayWindow::new(on_command);
+        cx.spawn(async move |cx| {
+            window.follow(overlays, cx).await;
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
 }

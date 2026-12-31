@@ -33,7 +33,18 @@ pub enum Command {
     /// already here, only deliver it.
     TryAgain,
     /// Close the message on screen. After a failure this erases what it kept.
+    /// A shortcut that does not work stays on screen.
     Dismiss,
+    /// Open the page of the system settings with the permission that the
+    /// shortcut waits for.
+    OpenAccessibilitySettings,
+    /// Open the settings of the app. The answer comes in [`Session::settings`].
+    OpenSettings,
+    /// Say again whether the shortcut works, for a user who opened the app while
+    /// it was running. It never disturbs a dictation or a failure.
+    ShowStatus,
+    /// The pointer entered or left the floating window, whatever it shows.
+    PointerOver(bool),
 }
 
 /// How a session behaves.
@@ -63,20 +74,14 @@ impl Default for Options {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum StartError {
-    #[error("the Accessibility permission is missing")]
-    AccessibilityNotGranted,
-    #[error("the global shortcut could not start: {0}")]
-    Listener(String),
-}
-
 /// A running session.
 pub struct Session {
     /// What the floating window shows. It starts hidden.
     pub overlays: UnboundedReceiver<Overlay>,
-    /// Sent once for each dictation that cannot go on because of the API key.
-    pub key_problems: UnboundedReceiver<KeyProblem>,
+    /// Each message is a request to open the settings of the app. It brings the
+    /// [`KeyProblem`] that stopped a dictation, or `None` when the user only
+    /// wants to see them.
+    pub settings: UnboundedReceiver<Option<KeyProblem>>,
     /// Saving or removing the key here also reaches the session.
     pub keys: Arc<dyn KeyStore>,
     pub commands: Commands,
@@ -93,6 +98,10 @@ impl Commands {
         self.0.event(match command {
             Command::TryAgain => Event::TryAgain,
             Command::Dismiss => Event::Dismiss,
+            Command::OpenAccessibilitySettings => Event::OpenAccessibilitySettings,
+            Command::OpenSettings => Event::OpenSettings,
+            Command::ShowStatus => Event::ShowStatus,
+            Command::PointerOver(over) => Event::PointerOver(over),
         });
     }
 }
@@ -120,30 +129,21 @@ impl Drop for Guard {
     }
 }
 
-/// Shows the notice of macOS that asks for the Accessibility permission.
+/// Starts a session and returns at once.
 ///
-/// Meant for when [`start`] answers [`StartError::AccessibilityNotGranted`]. It
-/// returns at once, and the permission only counts for the next [`start`].
-pub fn request_accessibility() {
-    focus::request_permission();
-}
-
-/// Starts to listen for the shortcut and returns at once.
-pub fn start(options: Options) -> Result<Session, StartError> {
+/// It never fails. While the shortcut does not work the floating window says
+/// why, and it starts to work by itself as soon as it can.
+pub fn start(options: Options) -> Session {
     let own_keys = OwnKeys::default();
     let escape = EscapeBlock::default();
     let (inbox, messages) = Inbox::new();
-    let keys = inbox.clone();
+    let sink = inbox.clone();
     let listening = hotkey::listen(
         options.shortcut,
         own_keys.clone(),
         escape.clone(),
-        move |at, key| keys.event_at(at, Event::Key(key)),
-    )
-    .map_err(|error| match error {
-        handy_keys::Error::AccessibilityNotGranted => StartError::AccessibilityNotGranted,
-        error => StartError::Listener(error.to_string()),
-    })?;
+        move |at, event| sink.event_at(at, event),
+    );
     let keys = Keys::new(
         Arc::new(Keychain::default()),
         Arc::new(|key| async move { ElevenLabs::new(key).check_key().await }.boxed()),
@@ -170,7 +170,7 @@ pub fn start(options: Options) -> Result<Session, StartError> {
         }),
         open_settings: Box::new(open_settings),
     };
-    Ok(spawn(ports, keys, inbox, messages, Some(listening)))
+    spawn(ports, keys, inbox, messages, Some(listening))
 }
 
 #[derive(Debug)]
@@ -292,12 +292,12 @@ fn spawn(
     listening: Option<Listening>,
 ) -> Session {
     let (sender, overlays) = futures::channel::mpsc::unbounded();
-    let (problems, key_problems) = futures::channel::mpsc::unbounded();
+    let (requests, settings) = futures::channel::mpsc::unbounded();
     let own = inbox.clone();
-    let thread = thread::spawn(move || run(ports, &own, &messages, &sender, &problems));
+    let thread = thread::spawn(move || run(ports, &own, &messages, &sender, &requests));
     Session {
         overlays,
-        key_problems,
+        settings,
         keys,
         commands: Commands(inbox.clone()),
         guard: Guard {
@@ -313,7 +313,7 @@ fn run(
     inbox: &Inbox,
     messages: &Receiver<Message>,
     overlays: &UnboundedSender<Overlay>,
-    key_problems: &UnboundedSender<KeyProblem>,
+    settings: &UnboundedSender<Option<KeyProblem>>,
 ) {
     let Ports {
         field,
@@ -352,9 +352,7 @@ fn run(
                 Effect::BlockEscape(on) => escape.set(on),
                 Effect::Transcribe => transcribe(inbox.clone()),
                 Effect::OpenSystemSettings(permission) => open_settings(permission),
-                Effect::ReportKeyProblem(problem) => {
-                    drop(key_problems.unbounded_send(problem));
-                }
+                Effect::OpenSettings(problem) => drop(settings.unbounded_send(problem)),
                 // There is no microphone yet, so there is no audio to manage.
                 Effect::StartCapture
                 | Effect::DiscardCapture
@@ -395,6 +393,7 @@ fn spawn_pastes(paster: Paster, inbox: Inbox) -> (Sender<PasteJob>, JoinHandle<(
     let thread = thread::spawn(move || {
         for job in asked {
             autoreleasepool(|_| {
+                let pasted = matches!(job, PasteJob::Paste { .. });
                 let (delivery, previous): (Delivery, _) = match job {
                     PasteJob::Paste {
                         text,
@@ -402,6 +401,7 @@ fn spawn_pastes(paster: Paster, inbox: Inbox) -> (Sender<PasteJob>, JoinHandle<(
                     } => paster.paste(&text, keep_in_clipboard),
                     PasteJob::Copy { text } => (paster.copy(&text), None),
                 };
+                log::info!("{}", outcome(pasted, delivery));
                 inbox.event(Event::Delivered(delivery));
                 if let Some(previous) = previous {
                     thread::sleep(paster.restore_delay);
@@ -411,6 +411,17 @@ fn spawn_pastes(paster: Paster, inbox: Inbox) -> (Sender<PasteJob>, JoinHandle<(
         }
     });
     (jobs, thread)
+}
+
+/// How a delivery ended, for the log. Being fixed, it can never carry the text.
+fn outcome(pasted: bool, delivery: Delivery) -> &'static str {
+    match delivery {
+        Delivery::Done if pasted => "delivery: pasted",
+        Delivery::Done => "delivery: copied",
+        Delivery::PermissionDenied => "delivery: only copied, the paste was not allowed",
+        Delivery::KeyFailed => "delivery: only copied, the paste failed",
+        Delivery::ClipboardFailed => "delivery: failed, the clipboard refused the text",
+    }
 }
 
 /// Opens the page of the system settings where the permission is granted.

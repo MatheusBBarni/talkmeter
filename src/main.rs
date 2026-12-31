@@ -1,19 +1,19 @@
-use std::process::ExitCode;
+use env_logger::Env;
+use talkmeter::{
+    app::{self, only_copy},
+    session,
+};
 
-use talkmeter::{app, session};
-
-fn main() -> ExitCode {
-    env_logger::init();
-    let session = match session::start(session::Options::default()) {
-        Ok(session) => session,
-        Err(error) => {
-            eprintln!("{}", app::strings::start_error(&error));
-            if matches!(error, session::StartError::AccessibilityNotGranted) {
-                session::request_accessibility();
-            }
-            return ExitCode::FAILURE;
-        }
+fn main() {
+    // `RUST_LOG` still wins when it is set.
+    env_logger::Builder::from_env(Env::default().default_filter_or("warn,talkmeter=info")).init();
+    // Two copies would both hear the shortcut, and paste and charge twice.
+    let Some(mut copy) = only_copy::claim() else {
+        log::info!("Talkmeter is already running, so this copy leaves");
+        return;
     };
+    let session = session::start(session::Options::default());
+    let commands = session.commands.clone();
+    copy.on_opened_again(move || commands.send(session::Command::ShowStatus));
     app::run(session);
-    ExitCode::SUCCESS
 }

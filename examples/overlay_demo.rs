@@ -19,7 +19,7 @@ use talkmeter::{
     app::{self, panel::KeyboardOwner},
     core::{
         cost::Cost,
-        overlay::{FailureKind, FieldStatus, ListenMode, Overlay},
+        overlay::{FailureKind, FieldStatus, ListenMode, Overlay, Shortcut},
     },
     session::Command,
 };
@@ -39,12 +39,15 @@ fn main() {
             println!("Click the buttons. \"Erase audio\" ends the demo.");
             show(&overlays, FAILED, Duration::ZERO);
             while let Ok(command) = clicked.recv() {
-                println!("clicked: {command:?}");
-                if command == Command::Dismiss {
-                    break;
+                println!("asked: {command:?}");
+                match command {
+                    Command::Dismiss => break,
+                    Command::TryAgain => {
+                        show(&overlays, transcribing(false), Duration::from_secs(1));
+                        show(&overlays, FAILED, Duration::ZERO);
+                    }
+                    _ => {}
                 }
-                show(&overlays, transcribing(false), Duration::from_secs(1));
-                show(&overlays, FAILED, Duration::ZERO);
             }
         } else {
             every_state(&overlays);
@@ -77,6 +80,19 @@ fn main() {
 
 fn every_state(overlays: &UnboundedSender<Overlay>) {
     const STAY: Duration = Duration::from_secs(3);
+    let shortcut = Shortcut {
+        control: false,
+        option: true,
+        shift: false,
+        command: true,
+    };
+    for overlay in [
+        Overlay::NeedsAccessibility,
+        Overlay::ShortcutFailed,
+        Overlay::Ready { shortcut },
+    ] {
+        show(overlays, overlay, STAY);
+    }
     for (mode, field) in [
         (ListenMode::Hold, FieldStatus::Active),
         (ListenMode::HandsFree, FieldStatus::Inactive),
